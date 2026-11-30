@@ -118,6 +118,55 @@ class GoalHistoryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.ns = load_projection()
 
+    def test_current_goal_objective_format_and_human_quotation(self):
+        prompt = ('<codex_internal_context source="goal">\n'
+                  'Continue working toward the active thread goal.\n\n'
+                  'Use the current goal_objective context as the task to pursue. '
+                  'If the objective is missing or truncated, retrieve the full objective with get_goal.\n'
+                  'Budget:\n- Tokens used: 1425536\n</codex_internal_context>')
+        for shape in ("response_item", "event_msg"):
+            self.assertIsNone(self.ns["codex_history_event_item"](source_user(prompt, shape=shape)))
+            for kinds in (None, ("user.text",), ("goal.internal_context", "user.text")):
+                self.assertEqual(self.ns["codex_history_event_item"](source_user(prompt, shape=shape, kinds=kinds))["text"], prompt)
+
+    def test_source_proof_repairs_inferred_user_origin_not_client_authorship(self):
+        cache = self.ns["CODEX_GOAL_HISTORY_REPAIR_CACHE"]
+        cache.is_hidden.return_value = True
+        event = imported(provider_origin={"provider": "codex", "kind": "user", "event_id": "msg_1"})
+        result = self.ns["project_legacy_imported_provider_event"](event, "chat")
+        self.assertEqual(result["prompt"], "")
+        self.assertEqual(result["provider_origin"]["kind"], "goal")
+        self.assertEqual(event["provider_origin"]["kind"], "user")
+        for fields in ({"provider_user_authored": True}, {"clientUserMessageId": "human"}, {"origin": {"kind": "user"}}):
+            human = {**event, **fields}
+            self.assertIs(self.ns["project_legacy_imported_provider_event"](human, "chat"), human)
+        cache.is_hidden.return_value = False
+        self.assertIs(self.ns["project_legacy_imported_provider_event"](event, "chat"), event)
+
+    def test_current_prompt_repair_uses_real_rollout_and_ledger_proof(self):
+        from test_codex_history_repair import CodexHistoryRepairTests, PROVIDER, normalize
+        fixture = CodexHistoryRepairTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        prompt = ('<codex_internal_context source="goal">\n'
+                  'Continue working toward the active thread goal.\n\n'
+                  'Use the current goal_objective context as the task to pursue. '
+                  'If the objective is missing or truncated, retrieve the full objective with get_goal.\n'
+                  '</codex_internal_context>')
+        target = fixture.fixture([source_user(prompt)], [prompt], mutate_target=lambda event: event.update(
+            provider_origin={"provider": "codex", "kind": "user"}))[0]
+        def classify(event):
+            record = self.ns["codex_history_user_record"](event)
+            if record is None:
+                return None
+            payload, text = record
+            return "goal" if self.ns["is_codex_goal_runtime_user_item"](payload, text) else "human"
+        fixture.cache.prepare("chat", PROVIDER, fixture.events, fixture.source, fixture.root, normalize, classify)
+        self.ns["CODEX_GOAL_HISTORY_REPAIR_CACHE"] = fixture.cache
+        self.assertTrue(fixture.cache.is_hidden("chat", target))
+        self.assertEqual(self.ns["project_legacy_imported_provider_event"](target, "chat")["prompt"], "")
+        self.assertIn(prompt, fixture.events.read_text().replace('\\n', '\n').replace('\\"', '"'))
+
     def test_typed_runtime_input_is_omitted_without_mutating_source(self):
         for shape in ("response_item", "event_msg"):
             event = source_user(shape=shape)

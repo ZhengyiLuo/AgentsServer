@@ -33918,13 +33918,22 @@ def project_legacy_imported_provider_event(
         or not isinstance(event.get("prompt"), str)
     ):
         return event
+    # Older importers label every role=user record with provider_origin.kind=user,
+    # including runtime injections. Source-backed repair is authoritative here;
+    # keep explicit client authorship and other human provenance intact.
+    goal_candidate = dict(event)
+    origin = goal_candidate.get("provider_origin")
+    if isinstance(origin, dict) and origin.get("provider") == "codex" and origin.get("kind") == "user":
+        goal_candidate.pop("provider_origin")
     if (
         str(event.get("backend") or "").strip().lower() == BACKEND_CODEX
-        and not codex_user_item_has_human_provenance(event)
+        and not codex_user_item_has_human_provenance(goal_candidate)
         and CODEX_GOAL_HISTORY_REPAIR_CACHE.is_hidden(session_id, event)
     ):
         projected = dict(event)
         projected["prompt"] = ""
+        if isinstance(origin, dict):
+            projected["provider_origin"] = {**origin, "kind": "goal"}
         projected["provider_runtime_context"] = "goal"
         projected["metadata_only"] = True
         projected[TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD] = True
@@ -47785,10 +47794,15 @@ def is_codex_goal_runtime_user_item(item: dict[str, Any], text: str) -> bool:
     return bool(
         candidate.count("<codex_internal_context") == 1
         and candidate.count("</codex_internal_context>") == 1
-        and body.count("<objective>") == 1
-        and body.count("</objective>") == 1
-        and objective is not None
-        and objective.group(1).strip()
+        and (
+            (body.count("<objective>") == 1
+             and body.count("</objective>") == 1
+             and objective is not None and objective.group(1).strip())
+            or body.startswith(
+                "Use the current goal_objective context as the task to pursue. "
+                "If the objective is missing or truncated, retrieve the full objective with get_goal."
+            )
+        )
     )
 
 

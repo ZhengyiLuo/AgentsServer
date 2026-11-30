@@ -16,8 +16,12 @@ import uuid
 import unicodedata
 
 import external_chat_peers as peers
-import test_chat_mailbox_runtime_isolated as mailbox_fixture
-import test_provider_chat_pairs_isolated as pair_fixture
+if __package__:
+    from . import test_chat_mailbox_runtime_isolated as mailbox_fixture
+    from . import test_provider_chat_pairs_isolated as pair_fixture
+else:
+    import test_chat_mailbox_runtime_isolated as mailbox_fixture
+    import test_provider_chat_pairs_isolated as pair_fixture
 
 TARGET = "sess_synthetic_zenith"
 OTHER = "sess_unrelated"

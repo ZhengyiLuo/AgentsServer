@@ -12,7 +12,10 @@ import unittest
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 import external_chat_peers as peers
-import test_provider_chat_pairs_isolated as pairs
+if __package__:
+    from . import test_provider_chat_pairs_isolated as pairs
+else:
+    import test_provider_chat_pairs_isolated as pairs
 
 
 class HTTPException(Exception):

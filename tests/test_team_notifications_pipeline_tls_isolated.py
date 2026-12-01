@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import traceback
+import sys
+import threading
 import unittest
 from unittest import mock
 import uuid
@@ -87,7 +89,22 @@ class NotificationPipelineTLSAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             server_identity="peer_tls_fixture", authorized=lambda: True,
             protocols=[NOTIFICATION_WEBSOCKET_PROTOCOL]))
 
+        def diagnose_missing_snapshot():
+            if frames or closed:
+                return
+            print("Notification fixture has no snapshot; subscription errors:", subscription_errors,
+                  file=sys.stderr, flush=True)
+            for ident, frame in sys._current_frames().items():
+                stack = traceback.format_stack(frame)
+                if any("mail" in line or "secure_peer" in line for line in stack):
+                    print(f"Fixture thread {ident}:\n{''.join(stack)}", file=sys.stderr, flush=True)
+        diagnostic = threading.Timer(4, diagnose_missing_snapshot)
+        diagnostic.daemon = True
+        diagnostic.start()
+        self.addCleanup(diagnostic.cancel)
+
         async def disconnect():
+            diagnostic.cancel()
             if not task.done():
                 await incoming.put(None)
                 await asyncio.wait_for(task, 5)

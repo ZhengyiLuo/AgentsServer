@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 import unittest
 from unittest import mock
 import uuid
@@ -49,6 +50,16 @@ class NotificationPipelineTLSAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def connect_notifications(self, previous=None):
         frames, closed = [], []
+        subscription_errors = []
+        subscribe = self.runtime.subscribe_team_notification_hints
+        def observed_subscribe(*args, **kwargs):
+            try:
+                return subscribe(*args, **kwargs)
+            except Exception:
+                subscription_errors.append(traceback.format_exc())
+                raise
+        self.enterContext(mock.patch.object(self.runtime, "subscribe_team_notification_hints",
+                                           side_effect=observed_subscribe))
         incoming, outgoing = asyncio.Queue(), asyncio.Queue()
         await incoming.put(json.dumps({"version": 2, "team_id": self.team, "previous_cursor": previous}))
         owner = self
@@ -68,6 +79,9 @@ class NotificationPipelineTLSAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 await outgoing.put(frame)
             async def close(self, code):
                 closed.append(code)
+                if not frames:
+                    await outgoing.put({"fixture_closed_before_snapshot": code,
+                                        "subscription_errors": subscription_errors})
 
         task = asyncio.create_task(serve_team_mail_hints(Socket(), self.runtime,
             server_identity="peer_tls_fixture", authorized=lambda: True,
@@ -82,7 +96,7 @@ class NotificationPipelineTLSAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         return frames, outgoing, disconnect
 
     def assert_frame(self, frame, kind):
-        self.assertEqual(set(frame), {"type", "server_identity", "hub_id", "stream_id", "cursor"})
+        self.assertEqual(set(frame), {"type", "server_identity", "hub_id", "stream_id", "cursor"}, frame)
         self.assertEqual(frame["type"], kind)
         self.assertEqual(frame["server_identity"], "peer_tls_fixture")
         self.assertEqual(frame["hub_id"], self.hub.hub_id)

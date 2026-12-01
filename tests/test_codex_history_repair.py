@@ -183,6 +183,26 @@ class CodexHistoryRepairTests(unittest.TestCase):
             self.assertTrue(self.cache.is_prepared("chat", PROVIDER))
             self.assertFalse(self.cache.is_hidden("chat", target))
 
+    def test_growing_rollout_retries_next_read_instead_of_caching_failure(self):
+        target = self.fixture()[0]
+        from codex_history_repair import _records
+        appended = False
+        def append_during_scan(path, stamp):
+            nonlocal appended
+            for row in _records(path, stamp):
+                yield row
+                if path == self.source.resolve() and not appended:
+                    appended = True
+                    with self.source.open("a") as output:
+                        output.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count"}}) + "\n")
+        with patch("codex_history_repair._records", side_effect=append_during_scan):
+            self.assertFalse(self.prepare())
+        self.assertFalse(self.cache.is_prepared("chat", PROVIDER))
+        self.assertFalse(self.cache.is_hidden("chat", target))
+        self.assertTrue(self.prepare())
+        self.assertTrue(self.cache.is_prepared("chat", PROVIDER))
+        self.assertTrue(self.cache.is_hidden("chat", target))
+
     def test_forget_during_preparation_prevents_resurrection(self):
         self.fixture()
         from codex_history_repair import _prove

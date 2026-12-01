@@ -390,6 +390,7 @@ def _target(event: dict) -> tuple[int, str, str] | None:
 class _Proof:
     provider_id: str
     targets: frozenset[tuple[int, str, str]] = frozenset()
+    complete: bool = True
     positions: frozenset[tuple[int, str]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -460,6 +461,7 @@ def _prove(session_id: str, provider_id: str, events: Path, source: Path | None,
     selected = ([current_key] if current_key in groups else []) + prior_keys
     budget = _SourceBudget(MAX_AGGREGATE_SOURCE_BYTES, MAX_AGGREGATE_SOURCE_RECORDS)
     targets = set()
+    complete = True
     for source_provider, source_path in selected:
         selected_batches = groups[(source_provider, source_path)]
         selected_candidates = [target for target in candidates if target[1] in selected_batches]
@@ -471,8 +473,10 @@ def _prove(session_id: str, provider_id: str, events: Path, source: Path | None,
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             # A missing, changed, oversized or ambiguous prior source cannot
             # invalidate a proof independently established from another source.
+            # Retry incomplete evidence at the next explicit history read.
+            complete = False
             continue
-    return _Proof(provider_id, frozenset(targets))
+    return _Proof(provider_id, frozenset(targets), complete=complete)
 
 
 def _prove_source(provider_id: str, source: Path, root: Path,
@@ -575,7 +579,7 @@ class CodexGoalHistoryRepairCache:
     def is_prepared(self, session_id: str, provider_id: str) -> bool:
         with self._lock:
             proof = self._proofs.get(session_id)
-            return proof is not None and proof.provider_id == provider_id
+            return proof is not None and proof.provider_id == provider_id and proof.complete
 
     def prepare(self, session_id: str, provider_id: str, events_path: Path,
                 source_path: Path | None, root: Path,
@@ -584,7 +588,7 @@ class CodexGoalHistoryRepairCache:
         with self._prepare_lock:
             with self._lock:
                 previous = self._proofs.get(session_id)
-                if previous and previous.provider_id == provider_id:
+                if previous and previous.provider_id == provider_id and previous.complete:
                     self._proofs.move_to_end(session_id)
                     return False
                 self._preparing, self._cancelled = session_id, False
@@ -592,18 +596,18 @@ class CodexGoalHistoryRepairCache:
                 proof = _prove(session_id, provider_id, events_path, source_path, root,
                                normalize_user, classify_user)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-                proof = _Proof(provider_id)
+                proof = _Proof(provider_id, complete=False)
             with self._lock:
                 self._preparing = None
                 if self._cancelled:
                     return bool(previous and previous.targets)
-                if previous and previous.provider_id != provider_id:
+                if previous:
                     # Proven immutable ledger positions stay proven when this
                     # chat rotates provider threads. Fresh credentials/source
                     # discovery must not resurrect old runtime-only bubbles.
                     remaining = max(0, MAX_TARGETS - len(previous.targets))
                     added = sorted(proof.targets - previous.targets)[:remaining]
-                    proof = _Proof(provider_id, previous.targets.union(added))
+                    proof = _Proof(provider_id, previous.targets.union(added), complete=proof.complete)
                 self._proofs[session_id] = proof
                 self._proofs.move_to_end(session_id)
                 while len(self._proofs) > MAX_SESSIONS:

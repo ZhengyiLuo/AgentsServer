@@ -144,7 +144,9 @@ class GoalHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.ns["project_legacy_imported_provider_event"](event, "chat"), event)
 
     def test_current_prompt_repair_uses_real_rollout_and_ledger_proof(self):
-        from test_codex_history_repair import CodexHistoryRepairTests, PROVIDER, normalize
+        from importlib import import_module
+        repair_tests = import_module(f"{__package__}.test_codex_history_repair" if __package__ else "test_codex_history_repair")
+        CodexHistoryRepairTests, PROVIDER, normalize = repair_tests.CodexHistoryRepairTests, repair_tests.PROVIDER, repair_tests.normalize
         fixture = CodexHistoryRepairTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)

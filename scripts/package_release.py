@@ -71,6 +71,7 @@ FILES = (
     "provider_connections.py",
     "cursor_api_key.py",
     "side_questions.py",
+    "workspace_layouts.py",
     "title_generation.py",
     "codex_side_question.py",
     "codex_side_chat_progress.py",

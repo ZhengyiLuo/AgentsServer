@@ -99,7 +99,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.turn = SimpleNamespace(next_notification=AsyncMock(side_effect=[message(), completed()]), close=AsyncMock())
         self.client = SimpleNamespace(
-            start=AsyncMock(), close=AsyncMock(),
+            start=AsyncMock(), close=AsyncMock(), inject_items=AsyncMock(),
             add_notification_handler=Mock(),
             request=AsyncMock(return_value={"config": {"mcp_servers": {"ordinary": {}, "dotted.name": {}}}}),
             start_thread=AsyncMock(return_value="temporary-thread"),
@@ -133,6 +133,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_next_turn_changes_model_and_effort_on_same_child_and_clears_previous(self):
         for custom in (False, True):
             with self.subTest(custom=custom):
+                self.client.inject_items.reset_mock()
                 self.client.fork_thread.reset_mock()
                 self.client.start_turn.reset_mock()
                 selection = ({"base_url": "https://example.invalid/v1", "model": "first-model",
@@ -151,6 +152,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(call.kwargs["overrides"]["model"], settings["model"])
                         self.assertEqual(call.kwargs["overrides"].get("effort"), settings["effort"] or None)
                         self.assertEqual(call.kwargs["overrides"]["collaborationMode"]["settings"]["reasoning_effort"], settings["effort"] or None)
+                        self.client.inject_items.assert_awaited_once_with("temporary-thread", [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": adapter.SIDE_INSTRUCTIONS}]}])
                         if custom:
                             self.assertEqual(call.kwargs["overrides"]["summary"], "auto")
                         else:

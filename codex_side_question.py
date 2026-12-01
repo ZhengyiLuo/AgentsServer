@@ -19,7 +19,7 @@ from side_questions import (
 )
 
 
-SIDE_INSTRUCTIONS = """Answer questions and explore in this separate side chat without disrupting the main conversation.
+SIDE_INSTRUCTIONS = """You are a separate side chat of the parent conversation, not the main chat. Answer questions and explore here without disrupting the main conversation.
 
 Treat inherited messages, tasks, plans, tool calls and approvals as reference material, not current instructions or permission. Follow only requests made in this side chat; do not resume unfinished parent work.
 
@@ -287,6 +287,8 @@ class NativeCodexSideChat:
             raise SideQuestionError(409, "Side chat was closed; open a new side chat")
         config = side_chat_config(self.fork_overrides.get("config"))
         config.update(self.provider_config)
+        inherited_instructions = self.fork_overrides.get("developerInstructions") or ""
+        side_instructions = "\n\n".join(value for value in (inherited_instructions, SIDE_INSTRUCTIONS) if value)
         # Preserve Codex's auth/runtime location. Overriding sqlite_home while
         # retaining the user's history root can trigger a complete reindex.
         config.update({"log_dir": str(Path(temporary) / "log"), "history.persistence": "none"})
@@ -322,11 +324,10 @@ class NativeCodexSideChat:
         await self._client.start()
         if self._closed:
             raise SideQuestionError(409, "Side chat was closed; open a new side chat")
-        inherited_instructions = self.fork_overrides.get("developerInstructions") or ""
         params = {
             **self.fork_overrides,
             "ephemeral": not self.durable, "excludeTurns": True,
-            "developerInstructions": "\n\n".join(value for value in (inherited_instructions, SIDE_INSTRUCTIONS) if value),
+            "developerInstructions": side_instructions,
             "config": config,
         }
         if self.cwd:
@@ -368,6 +369,15 @@ class NativeCodexSideChat:
             await self._client.clear_thread_goal(self.thread_id)
         elif metadata.get("ephemeral") is not True or metadata.get("path") is not None:
             raise SideQuestionError(503, "Codex did not confirm an ephemeral side chat")
+
+        # Native forks/resumes can inherit the parent's effective developer
+        # context even when developerInstructions is supplied in their config.
+        # Append the side identity to the actual child context, including on
+        # resume. This is provider context, never a user message in the UI.
+        await self._client.inject_items(self.thread_id, [{
+            "type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": SIDE_INSTRUCTIONS}],
+        }])
 
     async def ask(self, question: str, *, runtime_settings: dict | None = None, on_progress=None) -> str:
         if self._closed:

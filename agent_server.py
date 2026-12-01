@@ -90077,6 +90077,14 @@ async def notify_timeline_pins_changed(
         )
 
 
+from workspace_layouts import register_workspace_layout_routes
+register_workspace_layout_routes(
+    app, path=STATE_DIR / "workspace-layout.json", authorize=require_native_admin_control,
+    websocket_authorized=websocket_authorized, requested_protocols=websocket_requested_protocols,
+    hub=HUB, now=now_iso,
+)
+
+
 @app.get("/api/sessions/{session_id}/pins")
 async def get_session_timeline_pins(session_id: str) -> JSONResponse:
     require_timeline_pin_session(session_id)

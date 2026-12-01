@@ -69,6 +69,7 @@ RUNTIME_FILES=(
   "$SCRIPT_DIR/codex_response_stream.py"
   "$SCRIPT_DIR/provider_connections.py" "$SCRIPT_DIR/cursor_api_key.py"
   "$SCRIPT_DIR/side_questions.py"
+  "$SCRIPT_DIR/workspace_layouts.py"
   "$SCRIPT_DIR/title_generation.py"
   "$SCRIPT_DIR/codex_side_question.py"
   "$SCRIPT_DIR/codex_side_chat_progress.py"

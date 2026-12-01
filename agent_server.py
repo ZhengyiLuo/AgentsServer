@@ -24456,6 +24456,7 @@ async def _run_queued_turn_now_and_release(
         except BaseException:
             with suppress(BaseException):
                 await join_task_despite_caller_cancellation(settlement)
+        schedule_requested_force_send(session_id)
         schedule_requested_claude_followup(session_id)
 
 
@@ -24479,6 +24480,38 @@ def codex_goal_followup_requires_native(
 def claude_followup_selection_is_supported(selected: dict[str, Any]) -> bool:
     """Native user input, including selected local skills and @chat references."""
     return codex_goal_steer_selection_is_supported(selected)
+
+
+def schedule_requested_force_send(session_id: str) -> None:
+    """Complete an accepted startup-time Send now when its native owner is ready."""
+    active = ACTIVE.get(session_id)
+    head = next(iter(QUEUED_TURNS.get(session_id) or ()), None)
+    if (not active or not head or not head.get("_force_send_on_ready")
+            or not active.get("provider_turn_ready") or active.get("stop_requested")
+            or head.get("_paused_after_stop") or head.get("_native_delivery_fenced")):
+        return
+    previous = active.get("force_send_ready_task")
+    if isinstance(previous, asyncio.Task) and not previous.done():
+        return
+    run_id = active.get("run_id")
+
+    async def deliver() -> None:
+        pending = RUN_NOW_REQUESTS.get(session_id)
+        if pending is not None:
+            with suppress(Exception):
+                await asyncio.shield(pending[1])
+        if (ACTIVE.get(session_id) is not active or active.get("run_id") != run_id
+                or not active.get("provider_turn_ready") or active.get("stop_requested")
+                or head.get("_paused_after_stop") or head.get("_native_delivery_fenced")
+                or next(iter(QUEUED_TURNS.get(session_id) or ()), None) is not head):
+            return
+        head.pop("_force_send_on_ready", None)
+        try:
+            await run_queued_turn_now(session_id, str(head["queued_id"]))
+        except Exception:
+            logger.exception("Accepted startup Send now could not complete session=%s", session_id)
+
+    active["force_send_ready_task"] = asyncio.create_task(deliver())
 
 
 def schedule_requested_claude_followup(session_id: str) -> None:
@@ -25071,11 +25104,12 @@ async def _run_queued_turn_now_once(
         )
         interrupted = bool(stop_result.get("stopped")) and not deferred
         if deferred:
-            if stop_result.get("pending"):
+            if stop_result.get("pending") or (stop_result.get("deferred") and not stop_result.get("superseded")):
                 # The interrupt is still owned by the current turn. Preserve
                 # this explicit Send now as the next queue row, without
                 # claiming provider acceptance or creating another stop loop.
-                message = "Waiting for the current turn to stop. This message will send automatically."
+                waiting_for_start = bool(stop_result.get("deferred") and not stop_result.get("pending"))
+                message = "Sending when ready." if waiting_for_start else "Waiting for the current turn to stop. This message will send automatically."
                 async with QUEUE_LOCK:
                     queue_items = list(QUEUED_TURNS.get(session_id) or [])
                     queue_items.insert(0, selected)
@@ -25088,10 +25122,14 @@ async def _run_queued_turn_now_once(
                             "remaining": len(queue_items),
                         })
                     selected["_send_when_idle"] = True
+                    if waiting_for_start:
+                        selected["_force_send_on_ready"] = True
                     selected.pop("_update_transitioning", None)
                     QUEUED_TURNS[session_id] = deque(queue_items)
                     RUN_NOW_TURNS.pop(session_id, None)
                     STEERING_SESSIONS.discard(session_id)
+                if waiting_for_start:
+                    schedule_requested_force_send(session_id)
                 # The normal exact-owner terminal path schedules this queue.
                 # Also reconcile once in case release raced the interrupt.
                 if session_id not in BUSY_SESSIONS:
@@ -25113,16 +25151,10 @@ async def _run_queued_turn_now_once(
                 queue_items.insert(insert_at, selected)
                 QUEUED_TURNS[session_id] = deque(queue_items)
                 remaining = len(queue_items)
-            if stop_result.get("superseded"):
-                message = (
-                    "The active turn changed before it could be stopped. "
-                    "This message remains queued; try Force Send again shortly."
-                )
-            else:
-                message = (
-                    "The provider is still starting, so the current turn was not interrupted. "
-                    "This message remains queued; try Force Send again shortly."
-                )
+            message = (
+                "The active turn changed before it could be stopped. "
+                "This message remains queued; try Force Send again shortly."
+            )
             if not already_notified:
                 await append_event(session_id, "turn_deferred", {
                     "queued_id": queued_id,
@@ -31294,6 +31326,7 @@ async def mark_provider_turn_ready(
             return
         active["provider_turn_ready"] = True
         active["provider_session_id"] = provider_session_id
+    schedule_requested_force_send(session_id)
 
 
 async def mark_claude_sdk_turn_ready_after_ack(
@@ -31340,6 +31373,7 @@ async def mark_claude_sdk_turn_ready_after_ack(
         tools_ready = active.get("provider_tools_ready")
         if isinstance(tools_ready, asyncio.Event):
             tools_ready.set()
+    schedule_requested_force_send(session_id)
     schedule_requested_claude_followup(session_id)
     return True
 
@@ -31355,6 +31389,7 @@ def active_snapshot_input(active: dict[str, Any]) -> dict[str, Any]:
             "codex_goal_steer_queue",
             "codex_child_continuation_stop",
             "claude_send_now_task",
+            "force_send_ready_task",
             "owner_task",
         }
     }
@@ -74178,6 +74213,7 @@ async def run_codex_app_server(
                         with suppress(CodexAppServerError):
                             await turn.interrupt()
                     return
+                schedule_requested_force_send(session_id)
                 await bind_active_turn_and_reconcile_stop()
 
                 if codex_goal_time_budget_remaining(sess) is not None:

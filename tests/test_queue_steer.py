@@ -3221,6 +3221,25 @@ class RunQueuedTurnNowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["replays_interrupted_message"])
         self.assertEqual(promoted["prompt"], "Change course now.")
 
+    async def test_startup_send_delivers_once_on_ready_and_honors_stop(self) -> None:
+        head = agent_server.QUEUED_TURNS["chat-1"][0]
+        head["_force_send_on_ready"] = True
+        active = {"run_id": "run-starting", "provider_turn_ready": False}
+        agent_server.ACTIVE["chat-1"] = active
+        with patch.object(agent_server, "run_queued_turn_now", AsyncMock()) as deliver:
+            agent_server.schedule_requested_force_send("chat-1")
+            self.assertNotIn("force_send_ready_task", active)
+            await agent_server.mark_provider_turn_ready("chat-1", "run-starting", "native-thread")
+            agent_server.schedule_requested_force_send("chat-1")
+            await active["force_send_ready_task"]
+            deliver.assert_awaited_once_with("chat-1", "queued-steer")
+            self.assertNotIn("_force_send_on_ready", head)
+            head["_force_send_on_ready"] = True
+            head["_paused_after_stop"] = True
+            agent_server.schedule_requested_force_send("chat-1")
+            await asyncio.sleep(0)
+            deliver.assert_awaited_once()
+
     async def test_unready_provider_leaves_force_send_message_in_the_queue(self) -> None:
         append_event = AsyncMock(return_value={})
         with patch.object(
@@ -3229,13 +3248,15 @@ class RunQueuedTurnNowTests(unittest.IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
                 return_value={"stopped": False, "deferred": True},
         ) as stop_turn, \
-                patch.object(agent_server, "append_event", append_event), \
+                patch.object(agent_server, "append_durable_event", append_event), \
                 patch.object(agent_server, "BUSY_SESSIONS", {"chat-1"}), \
                 patch.object(agent_server, "schedule_next_queued_turn") as schedule_next:
             result = await run_queued_turn_now("chat-1", "queued-steer")
 
         self.assertFalse(result["ok"])
         self.assertTrue(result["deferred"])
+        self.assertTrue(result["send_when_idle"])
+        self.assertEqual(result["message"], "Sending when ready.")
         self.assertFalse(result["interrupted"])
         self.assertTrue(stop_turn.await_args.kwargs["require_provider_turn_ready"])
         self.assertFalse(stop_turn.await_args.kwargs["hard_terminalize_on_timeout"])
@@ -3256,7 +3277,7 @@ class RunQueuedTurnNowTests(unittest.IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
                 return_value={"stopped": False, "deferred": True},
         ), \
-                patch.object(agent_server, "append_event", append_event), \
+                patch.object(agent_server, "append_durable_event", append_event), \
                 patch.object(agent_server, "BUSY_SESSIONS", {"chat-1"}):
             first = await run_queued_turn_now("chat-1", "queued-steer")
             second = await run_queued_turn_now("chat-1", "queued-steer")

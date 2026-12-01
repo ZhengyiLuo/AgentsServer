@@ -68,6 +68,13 @@ class MailPipelineTLSAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
         def private_dial(connection):
             self.assertEqual((connection.host, connection.port), (tls.HOST, 17857))
+            # This fixture deliberately has only one HTTP worker. Reading a
+            # completed response does not mean its server thread has released
+            # that slot yet. Drain the previous finite request before injecting
+            # the next private connection; otherwise setup/subscribe races the
+            # fixture's capacity rejection instead of testing mail lifecycle.
+            self.assertTrue(self.tls.server.wait_for_workers(2),
+                            "previous fixture HTTP request did not settle")
             self.dials += 1
             server_raw, client_raw = socket.socketpair()
             self.tls.sockets.extend((server_raw, client_raw))

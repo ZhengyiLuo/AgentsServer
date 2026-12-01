@@ -10,6 +10,7 @@ Run only through public_chat_share_safe_tests.py.
 from __future__ import annotations
 
 import asyncio
+import gc
 from contextlib import closing
 import json
 from pathlib import Path
@@ -34,6 +35,11 @@ from tests import test_peer_mail_hint_tls_isolated as tls
 
 class MailPipelineTLSAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # The full shard leaves cyclic mock/AST graphs from earlier cases.
+        # Collect those before starting deadline-sensitive TLS workers: a
+        # collection triggered by sqlite3.connect in a worker can otherwise
+        # consume the entire snapshot deadline while holding the GIL.
+        gc.collect()
         temporary = tempfile.TemporaryDirectory(prefix="mail-pipeline-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)

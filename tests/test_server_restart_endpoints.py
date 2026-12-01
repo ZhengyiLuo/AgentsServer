@@ -203,6 +203,19 @@ def restart_environment(root: Path):
 
 
 class ServerRestartStateTests(unittest.TestCase):
+    def test_explicit_force_omits_continuation_control_instead_of_sending_false(self):
+        payload = {
+            "request_id": str(uuid.uuid4()),
+            "expected_server_identity": SERVER_IDENTITY,
+            "expected_server_instance_id": SERVER_INSTANCE_ID,
+            "confirmed": True, "force": True, "force_confirmed": True,
+            "expected_update_schedule_id": "a" * 32,
+        }
+        self.assertIsNone(agent_server.ServerRestartRequest.model_validate(payload).resume_interrupted_turns)
+        with self.assertRaises(ValueError):
+            agent_server.ServerRestartRequest.model_validate({**payload, "resume_interrupted_turns": False})
+        self.assertIs(agent_server.ServerRestartRequest.model_validate({**payload, "resume_interrupted_turns": True}).resume_interrupted_turns, True)
+
     def test_update_schedule_binding_requires_exact_forced_restart(self):
         schedule_id = "a" * 32
         common = {

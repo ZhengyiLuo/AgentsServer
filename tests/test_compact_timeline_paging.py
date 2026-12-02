@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import agent_server
+import httpx
 
 
 class CompactTimelinePagingTests(unittest.IsolatedAsyncioTestCase):
@@ -1873,6 +1874,97 @@ class CompactTimelinePagingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [event["thread_id"] for event in page["events"]],
             ["root-thread", "root-thread"],
+        )
+
+    async def test_semantic_session_get_recovers_runless_parent_compaction(self) -> None:
+        session = {"id": self.session_id, "backend": "codex"}
+        self.write_events([
+            self.event(1, "turn_started", run_id="parent-run"),
+            self.event(2, "provider_session", run_id="parent-run", provider_session_id="parent"),
+        ])
+        path = f"/api/sessions/{self.session_id}"
+        transport = httpx.ASGITransport(app=agent_server.app)
+        with (
+            patch.object(agent_server.STORE, "sessions", {self.session_id: session}),
+            patch.object(agent_server, "AGENT_TOKEN", "test-token"),
+            patch.object(agent_server, "schedule_provider_history_sync"),
+        ):
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://127.0.0.1",
+                headers={"X-AgentsDock-Token": "test-token"},
+            ) as client:
+                warm = await client.get(path, params={"page_mode": "semantic"})
+                warm.raise_for_status()
+                with agent_server.events_path(self.session_id).open("a", encoding="utf-8") as journal:
+                    for seq, thread, sample in [(3, "child", "child"), (4, "parent", "child")]:
+                        event = self.event(
+                            seq, "codex_compaction_completed", thread_id=thread, item_id=thread,
+                            status="failed", error=f"{thread} diagnostic",
+                            token_usage_before={"thread_id": sample},
+                        )
+                        journal.write(json.dumps(event) + "\n")
+                raw = await client.get(path)
+                raw.raise_for_status()
+                self.assertEqual(
+                    [e["error"] for e in raw.json()["events"] if e["type"] == "codex_compaction_completed"],
+                    ["child diagnostic", "parent diagnostic"],
+                )
+                for cold in (False, True):
+                    if cold:
+                        agent_server.TIMELINE_INDEX_CACHE.clear()
+                    semantic = await client.get(path, params={"page_mode": "semantic"})
+                    semantic.raise_for_status()
+                    self.assertEqual(
+                        [e["error"] for e in semantic.json()["events"] if e["type"] == "codex_compaction_completed"],
+                        ["parent diagnostic"],
+                    )
+
+    def test_compaction_ownership_is_scoped_to_its_run_in_journal_order(self) -> None:
+        def receipt(seq, thread, sample, **fields):
+            return self.event(
+                seq, "codex_compaction_completed", thread_id=thread, item_id=f"item-{seq}",
+                token_usage_after={"thread_id": sample}, **fields,
+            )
+
+        self.write_events([
+            # A newer snapshot root cannot establish ownership of this historical event.
+            receipt(1, "legacy", "legacy"),
+            receipt(2, "unbound", "other"),
+            self.event(3, "turn_started", run_id="old"),
+            self.event(4, "provider_session", run_id="old", backend="codex", thread_id="old-root"),
+            receipt(5, "old-root", "sample-from-child", run_id="old"),
+            self.event(6, "turn_finished", run_id="old"),
+            receipt(7, "unbound-again", "unbound-again"),
+            self.event(8, "turn_started", run_id="current"),
+            self.event(9, "provider_session", run_id="current", provider_session_id="new-root"),
+            receipt(10, "old-root", "sample-from-child", run_id="old"),
+            receipt(11, "foreign", "foreign", run_id="current"),
+            receipt(12, "new-root", "sample-from-child"),
+            self.event(13, "turn_finished", run_id="current"),
+            # Session metadata can corroborate its own root on unbound receipts.
+            receipt(14, "new-root", "sample-from-child"),
+            # Neither a future binding on this run nor a Claude provider ID
+            # establishes a Codex owner at the earlier journal position.
+            self.event(15, "turn_started", run_id="recovered"),
+            self.event(16, "provider_session", run_id="recovered", backend="claude", provider_session_id="claude-id"),
+            receipt(17, "unbound-yet", "unbound-yet"),
+            self.event(18, "provider_session", run_id="recovered", backend="codex", provider_session_id="later-root"),
+            receipt(19, "unbound-yet", "unbound-yet"),
+            receipt(20, "later-root", "child-sample"),
+            self.event(21, "turn_stopped", run_id="recovered"),
+            receipt(22, "after-stop", "after-stop"),
+            self.event(23, "turn_started", run_id="failed"),
+            self.event(24, "provider_session", run_id="failed", provider_session_id="failed-root"),
+            self.event(25, "turn_finished", run_id="failed", status="failed", error="turn error"),
+            receipt(26, "after-error", "after-error"),
+        ])
+        session = {"id": self.session_id, "backend": "codex", "codex_thread_id": "new-root"}
+        with patch.object(agent_server.STORE, "sessions", {self.session_id: session}):
+            page = agent_server.read_semantic_timeline_page(self.session_id, limit=30, tail=True)
+        self.assertEqual(
+            [e["seq"] for e in page["events"] if e["type"] == "codex_compaction_completed"],
+            [1, 5, 7, 10, 12, 14, 17, 20, 22, 26],
         )
 
     def test_semantic_paging_recovers_pruned_child_ownership_from_timeline(self) -> None:

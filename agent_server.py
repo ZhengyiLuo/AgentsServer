@@ -5347,7 +5347,7 @@ ARTIFACT_PUBLICATION_LOCK_STRIPES = tuple(asyncio.Lock() for _ in range(64))
 TIMELINE_PIN_LOCK_STRIPES = tuple(asyncio.Lock() for _ in range(64))
 TIMELINE_INDEX_CACHE_MAX = int(agentsdock_setting("TIMELINE_INDEX_CACHE_MAX", "24"))
 TIMELINE_INDEX_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
-TIMELINE_INDEX_PROJECTION_VERSION = 7
+TIMELINE_INDEX_PROJECTION_VERSION = 8
 # Retained as a compatibility/testing surface; synchronization uses the fixed
 # stripe pool below so deleted-session churn cannot leak one lock per chat.
 TIMELINE_INDEX_LOCKS: dict[str, threading.Lock] = {}
@@ -34665,6 +34665,9 @@ def _build_timeline_index_locked(session_id: str) -> dict[str, Any]:
         if can_append
         else {}
     )
+    codex_provider_thread_by_run: dict[str, str] = (
+        cached["codex_provider_thread_by_run"] if can_append else {}
+    )
     job_by_run: dict[str, str] = (
         cached.get("job_by_run") or {}
         if can_append
@@ -34976,6 +34979,8 @@ def _build_timeline_index_locked(session_id: str) -> dict[str, Any]:
                 "file_names": [],
                 "has_user": False,
             }
+            if key.startswith("turn:"):
+                record["_turn_run_id"] = str(event.get("run_id") or "").strip()
             by_key[key] = record
             records.append(record)
             if key.startswith("turn:") and not is_native_goal_steer_event(event):
@@ -35212,32 +35217,6 @@ def _build_timeline_index_locked(session_id: str) -> dict[str, Any]:
                 ):
                     durable_child_codex_thread_ids.add(durable_child_thread_id)
                     child_codex_thread_ids.add(durable_child_thread_id)
-            event_thread_id = str(event.get("thread_id") or "").strip()
-            usage_thread_ids = {
-                str(usage.get("thread_id") or "").strip()
-                for usage in (
-                    event.get("token_usage_before"),
-                    event.get("token_usage_after"),
-                )
-                if isinstance(usage, dict)
-                and str(usage.get("thread_id") or "").strip()
-            }
-            leaked_child_compaction = bool(
-                event_type in TIMELINE_INDEX_CODEX_COMPACTION_TYPES
-                and event_thread_id
-                and (
-                    event_thread_id in child_codex_thread_ids
-                    or any(
-                        usage_thread_id != event_thread_id
-                        for usage_thread_id in usage_thread_ids
-                    )
-                )
-            )
-            if leaked_child_compaction:
-                # Older app-server builds projected child-native compactions
-                # into the parent's JSONL. Keep the durable audit record, but
-                # do not expose it as a top-level chat lifecycle landmark.
-                continue
             is_forked = event.get("forked") is True
             is_fork_internal = event.get("purpose") in FORK_INTERNAL_PURPOSES
             if is_forked and is_fork_internal and run_id:
@@ -35252,6 +35231,41 @@ def _build_timeline_index_locked(session_id: str) -> dict[str, Any]:
                 or run_id in internal_status_run_ids
             ):
                 continue
+            if event_type == "provider_session" and run_id:
+                backend = event.get("backend") or session.get("backend")
+                if backend == BACKEND_CODEX:
+                    thread_id = str(
+                        event.get("provider_session_id") or event.get("thread_id") or ""
+                    ).strip()
+                    if thread_id:
+                        codex_provider_thread_by_run[run_id] = thread_id
+            if event_type in {"turn_finished", "turn_stopped"}:
+                terminal_key = current_turn_by_run.get(run_id) if run_id else active_turn_key
+                if terminal_key in by_key:
+                    # An errored terminal can remain the presentation anchor
+                    # for its turn, but cannot own subsequent runless receipts.
+                    by_key[terminal_key].pop("_turn_run_id", None)
+            if event_type in TIMELINE_INDEX_CODEX_COMPACTION_TYPES:
+                event_thread_id = str(event.get("thread_id") or "").strip()
+                if event_thread_id:
+                    # Native lifecycle receipts can omit run_id. Only borrow
+                    # the foreground turn at this position in the journal.
+                    owner_run = run_id or by_key.get(active_turn_key, {}).get("_turn_run_id")
+                    bound_thread = codex_provider_thread_by_run.get(owner_run)
+                    if event_thread_id in child_codex_thread_ids:
+                        continue
+                    if bound_thread:
+                        if event_thread_id != bound_thread:
+                            continue
+                    elif event_thread_id != root_codex_thread_id and any(
+                        sample_thread != event_thread_id
+                        for usage in (event.get("token_usage_before"), event.get("token_usage_after"))
+                        if isinstance(usage, dict)
+                        and (sample_thread := str(usage.get("thread_id") or "").strip())
+                    ):
+                        # Without a binding, keep the legacy orphan-child signal.
+                        # A sample describes token accounting and can be stale.
+                        continue
             indexed_job = (
                 event.get("job")
                 if isinstance(event.get("job"), dict)
@@ -35849,6 +35863,7 @@ def _build_timeline_index_locked(session_id: str) -> dict[str, Any]:
         "landmarks_by_key": landmarks_by_key,
         "landmark_order": landmark_order,
         "active_turn_key": active_turn_key,
+        "codex_provider_thread_by_run": codex_provider_thread_by_run,
         "current_turn_by_run": current_turn_by_run,
         "job_by_run": job_by_run,
         "job_timeline_group_by_run": job_timeline_group_by_run,

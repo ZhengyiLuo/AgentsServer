@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from codex_app_server import CodexAppServerClient, CodexAppServerError, decline_server_request
+from codex_app_server import CodexAppServerClient, CodexAppServerError, CodexAppServerRequestError, decline_server_request
 from side_questions import (
     MAX_OUTPUT_BYTES, SideQuestionError, isolated_environment, run_isolated_command,
 )
@@ -126,6 +126,38 @@ async def _verify_protocol(executable: str, temporary: str, env: dict, *, requir
 async def _verify_isolated_protocol(executable: str, temporary: str, env: dict):
     # Endpoint probes still use empty environments; Side chat does not.
     await _verify_protocol(executable, temporary, env, require_empty_environments=True)
+
+
+async def delete_saved_codex_side_forks(forks, *, executable, env):
+    """Delete locally saved child rollouts through Codex, including after restart."""
+    # This private process uses the same native storage as the side-chat process.
+    # History management needs neither inference nor a custom endpoint credential.
+    with tempfile.TemporaryDirectory(prefix="agentsdock-side-delete-") as temporary:
+        client = CodexAppServerClient(executable, cwd=temporary, env_factory=lambda: isolated_environment(env))
+        try:
+            identities = (*forks.keys(), *forks.values())
+            if any(not isinstance(value, str) or not value.strip() for value in identities) or set(forks).intersection(forks.values()):
+                raise SideQuestionError(502, "Invalid native side-chat identity")
+            # Validate every retained generation before the first destructive RPC.
+            for thread_id, parent_id in forks.items():
+                try:
+                    metadata = await client.read_thread(thread_id, include_turns=False)
+                except CodexAppServerRequestError as exc:
+                    if exc.code != -32600 or exc.error.get("message") != f"thread not loaded: {thread_id}":
+                        raise
+                    # thread/read has no dedicated absence result. Let thread/delete
+                    # confirm the same ID, including after a lost acknowledgement.
+                else:
+                    if metadata.get("id") != thread_id or metadata.get("forkedFromId") != parent_id:
+                        raise SideQuestionError(502, "Codex returned a different side-chat fork")
+            for thread_id in forks:
+                try:
+                    await client.delete_thread(thread_id)
+                except CodexAppServerRequestError as exc:
+                    if exc.code != -32600 or exc.error.get("message") != f"no rollout found for thread id {thread_id}":
+                        raise
+        finally:
+            await client.close()
 
 
 class NativeCodexSideChat:
@@ -353,7 +385,17 @@ class NativeCodexSideChat:
             self.thread_id = await self._client.resume_thread(saved_id, params)
         else:
             # Native ephemeral forks cannot carry deferGoalContinuation.
-            self.thread_id = await self._client.fork_thread(self.parent_thread_id, params)
+            try:
+                self.thread_id = await self._client.fork_thread(self.parent_thread_id, params)
+            except BaseException as exc:
+                unretired = getattr(exc, "unretired_fork_thread_ids", ())
+                if self.durable and self.persist_state is not None and len(unretired) == 1 and unretired[0] != self.parent_thread_id:
+                    await self.persist_state({"thread_id": unretired[0]})
+                raise
+            if self.durable and self.persist_state is not None and self.thread_id != self.parent_thread_id:
+                # Record ownership before the next native read. Deletion waits for
+                # this opener even when a concurrent close interrupts that read.
+                await self.persist_state({"thread_id": self.thread_id})
         if self._closed:
             # A fork reply can race Stop. Do not let the following read lazily
             # restart a private transport that cleanup has already closed.

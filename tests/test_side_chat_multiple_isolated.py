@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -283,6 +283,83 @@ class MultipleSideChatsTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.close()
         self.assertEqual(await self.get(), blank)
         self.assertEqual((await self.client.delete(url)).json()["side_chats"], [blank])
+
+    async def test_provider_delete_retries_after_restart_preserves_siblings_and_cleared_generation(self):
+        owner = hashlib.sha256(b"owner").hexdigest()
+        kept = await self.get()
+        await self.create("target")
+        store = self.runtime.synced.store
+        def bind(child):
+            row = store.load(owner, "main", "target")
+            row["_provider_state"] = {"backend": "codex", "parent_id": "main-native", "codex": {"thread_id": child}}
+            store.save(owner, "main", row, chat_key="target")
+        bind("first-fork")
+        next_generation = (await self.client.delete(self.base + "/target")).json()["side_chat_id"]
+        bind("second-fork")
+        remove = self.runtime.synced.delete_native_forks = AsyncMock(side_effect=RuntimeError("upstream details"))
+        url = self.base + "s/" + next_generation + "/conversation"
+        failure = await self.client.delete(url)
+        self.assertEqual(failure.status_code, 502)
+        self.assertNotIn("upstream", failure.text)
+        self.assertEqual((await self.get(next_generation))["side_chat_id"], next_generation)
+        self.assertEqual((await self.get())["side_chat_id"], kept["side_chat_id"])
+        remove.assert_awaited_once_with("main", {"first-fork": "main-native", "second-fork": "main-native"})
+        await self.runtime.close()
+        self.runtime.synced = side.SyncedSideChats(self.path, native_factory=self.factory,
+                                                  delete_native_forks=AsyncMock(), notify=self.notify)
+        self.assertEqual((await self.client.delete(url)).status_code, 200)
+        self.runtime.synced.delete_native_forks.assert_awaited_once_with("main", {"first-fork": "main-native", "second-fork": "main-native"})
+        self.assertEqual((await self.client.delete(url)).status_code, 200)
+        self.assertEqual(self.runtime.synced.delete_native_forks.await_count, 1)
+
+    async def test_clear_recovers_after_failed_delete_without_resuming_a_partly_deleted_fork(self):
+        owner = hashlib.sha256(b"owner").hexdigest()
+        await self.get()
+        await self.create("retry")
+        runtime = self.runtime.synced
+        document = runtime.store.load(owner, "main", "retry")
+        document["_provider_state"] = {"backend": "codex", "parent_id": "parent", "codex": {"thread_id": "uncertain"}}
+        runtime.store.save(owner, "main", document, chat_key="retry")
+        runtime.delete_native_forks = AsyncMock(side_effect=RuntimeError("failure"))
+        self.assertEqual((await self.client.delete(self.base + "s/retry/conversation")).status_code, 502)
+        self.assertEqual((await self.client.post(self.base, json={"request_id": "new", "side_chat_id": "retry",
+                                                                "question": "keep working"})).status_code, 409)
+        cleared = await self.client.delete(self.base + "/retry")
+        self.assertEqual(cleared.status_code, 200)
+        new_id = cleared.json()["side_chat_id"]
+        document = runtime.store.load(owner, "main", "retry")
+        self.assertIsNone(document["_provider_state"])
+        self.assertNotIn("_deleting_native", document)
+        runtime.delete_native_forks = AsyncMock()
+        self.assertEqual((await self.client.delete(self.base + f"s/{new_id}/conversation")).status_code, 200)
+        runtime.delete_native_forks.assert_awaited_once_with("main", {"uncertain": "parent"})
+
+    async def test_late_fork_id_after_clear_is_only_retained_for_later_delete(self):
+        owner = hashlib.sha256(b"owner").hexdigest()
+        await self.get()
+        await self.create("race")
+        cleared = (await self.client.delete(self.base + "/race")).json()
+        runtime = self.runtime.synced
+        state = {"backend": "codex", "parent_id": "parent", "codex": {"thread_id": "late-fork"}}
+        with self.assertRaises(side.SideQuestionError):
+            await runtime._provider_state((owner, "main", "race"), "race", state)
+        self.assertIsNone(runtime.store.load(owner, "main", "race")["_provider_state"])
+        runtime.delete_native_forks = AsyncMock()
+        url = self.base + "s/" + cleared["side_chat_id"] + "/conversation"
+        self.assertEqual((await self.client.delete(url)).status_code, 200)
+        runtime.delete_native_forks.assert_awaited_once_with("main", {"late-fork": "parent"})
+
+    async def test_claude_side_question_and_empty_tab_have_no_native_fork(self):
+        await self.get()
+        await self.create("claude")
+        owner = hashlib.sha256(b"owner").hexdigest()
+        store = self.runtime.synced.store
+        doc = store.load(owner, "main", "claude")
+        doc["_provider_state"] = {"backend": "claude", "parent_id": "parent-claude-session"}
+        store.save(owner, "main", doc, chat_key="claude")
+        self.runtime.synced.delete_native_forks = AsyncMock()
+        self.assertEqual((await self.client.delete(self.base + "s/claude/conversation")).status_code, 200)
+        self.runtime.synced.delete_native_forks.assert_not_awaited()
 
     async def test_stop_before_extra_chat_post_and_request_ids_cannot_cross_chats(self):
         first, second = await self.get(), await self.create()

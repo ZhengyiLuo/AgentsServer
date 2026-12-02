@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import codex_side_question as adapter
 import codex_provider
@@ -93,6 +93,62 @@ class ConfigurationTests(unittest.TestCase):
             self.assertTrue(config[key])
             self.assertNotIn(key, adapter.side_chat_config())
         self.assertEqual(json.dumps(parent, sort_keys=True), before)
+
+
+class DeleteSavedForkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parked_or_imported_main_thread_prevents_any_native_deletion(self):
+        # Exercise the production guard without booting the server or loading
+        # the developer's configured state.
+        import ast
+        from typing import Any
+        source = Path(__file__).parents[1] / "agent_server.py"
+        selected = [node for node in ast.parse(source.read_text()).body
+                    if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name in
+                    {"delete_side_chat_native_forks", "session_references_codex_thread"}]
+        scope = {"Any": Any, "CODEX_BIN": "codex", "runner_env": dict, "side_questions": SimpleNamespace(SideQuestionError=SideQuestionError),
+                 "DEFAULT_BACKEND": "codex", "BACKEND_CODEX": "codex",
+                 "STORE": SimpleNamespace(sessions={"one": {"backend": "claude", "session_id": "claude", "codex_thread_id": "parked"},
+                                                   "two": {"backend": "codex", "session_id": "active", "codex_thread_id": "another"}})}
+        exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), "exec"), scope)
+        with patch.object(adapter, "delete_saved_codex_side_forks", new_callable=AsyncMock) as native:
+            for protected in ("parked", "active", "another"):
+                with self.assertRaises(SideQuestionError):
+                    await scope["delete_side_chat_native_forks"]("one", {"side": "parent", protected: "parent"})
+            native.assert_not_awaited()
+            await scope["delete_side_chat_native_forks"]("one", {"side": "parent"})
+            native.assert_awaited_once_with({"side": "parent"}, executable="codex", env={})
+
+    async def test_check_child_lineage_and_require_specific_native_acknowledgement(self):
+        from codex_app_server import CodexAppServerRequestError
+        client = AsyncMock()
+        with patch.object(adapter, "CodexAppServerClient", return_value=client):
+            async def remove():
+                await adapter.delete_saved_codex_side_forks({"fork": "main"}, executable="codex", env={})
+            for metadata in ({"id": "main", "forkedFromId": "main"}, {"id": "fork", "forkedFromId": "sibling"}):
+                client.read_thread.return_value = metadata
+                with self.assertRaises(SideQuestionError):
+                    await remove()
+            client.delete_thread.assert_not_awaited()
+            client.read_thread.return_value = {"id": "fork", "forkedFromId": "main"}
+            await remove()
+            client.delete_thread.assert_awaited_once_with("fork")
+            client.read_thread.side_effect = CodexAppServerRequestError("thread/read",
+                {"code": -32600, "message": "thread not loaded: fork"})
+            client.delete_thread.side_effect = CodexAppServerRequestError("thread/delete",
+                {"code": -32600, "message": "no rollout found for thread id fork"})
+            await remove()
+            client.delete_thread.side_effect = CodexAppServerRequestError("thread/delete",
+                {"code": -32600, "message": "no rollout found for thread id other"})
+            with self.assertRaises(CodexAppServerRequestError):
+                await remove()
+            client.read_thread.side_effect = CodexAppServerRequestError("thread/read",
+                {"code": -32600, "message": "access denied"})
+            client.delete_thread.reset_mock()
+            with self.assertRaises(CodexAppServerRequestError):
+                await remove()
+            client.delete_thread.assert_not_awaited()
+            with self.assertRaises(SideQuestionError):
+                await adapter.delete_saved_codex_side_forks({"parent": "parent"}, executable="codex", env={})
 
 
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -213,7 +269,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fork["ephemeral"])
         self.assertTrue(fork["deferGoalContinuation"])
         self.client.clear_thread_goal.assert_awaited_once_with("temporary-thread")
-        saved.assert_awaited_once_with({"thread_id": "temporary-thread", "path": "/private/native-side.jsonl"})
+        self.assertEqual(saved.await_args_list, [call({"thread_id": "temporary-thread"}),
+                call({"thread_id": "temporary-thread", "path": "/private/native-side.jsonl"})])
         await chat.close()
         self.turn.next_notification.side_effect = [message(), completed()]
         resumed = adapter.NativeCodexSideChat("parent-thread", executable="synthetic-codex", model=None,

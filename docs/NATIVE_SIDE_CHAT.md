@@ -63,6 +63,17 @@ Repeating deletion for a removed generation returns the current collection.
 A deletion broadcasts `side_chat_updated` without a `side_chat_id` so other
 clients reload the collection and drop the removed tab.
 
+With `side_questions.delete_codex_thread`, an explicit tab deletion calls
+Codex `thread/delete` for the native forks recorded for that conversation.
+Codex also removes their spawned subagents. The server keeps the tab until
+Codex confirms deletion or reports that the specified rollout is already gone.
+A failed provider request can be retried. Clear starts a fresh generation
+in the same tab and retains its previous fork ID for a future Delete. Older
+servers did not record which tab owned forks abandoned by a previous Clear.
+Claude uses the parent's native `/btw` operation, so there is no independent
+Claude session to remove. The ordinary sidebar action **Delete from AgentsDock**
+continues to keep the main chat's provider history.
+
 Snapshots and conversation-specific `side_chat_updated` invalidations include an opaque
 `conversation_id` that stays stable across Clear. `side_chat_id` changes on
 Clear and remains the request-generation fence. Revisions are per conversation.

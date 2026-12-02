@@ -86661,7 +86661,16 @@ def require_side_question_admission():
         raise side_questions.SideQuestionError(503, blocker or "Server is shutting down")
 
 
-SIDE_QUESTIONS = side_questions.SideQuestions(native_factory=create_native_side_chat,
+async def delete_side_chat_native_forks(session_id: str, forks):
+    from codex_side_question import delete_saved_codex_side_forks
+    # Imported/aliased main sessions are independent owners. Never purge their records.
+    for session in STORE.sessions.values():
+        if any(session_references_codex_thread(session, thread_id) for thread_id in forks):
+            raise side_questions.SideQuestionError(502, "This native conversation belongs to a main chat")
+    await delete_saved_codex_side_forks(forks, executable=CODEX_BIN, env=runner_env())
+
+
+SIDE_QUESTIONS = side_questions.SideQuestions(native_factory=create_native_side_chat, delete_native_forks=delete_side_chat_native_forks,
     storage_path=STATE_DIR / "side_chats.sqlite3", notify=lambda session_id, event: HUB.broadcast(session_id, event),
     admission_check=require_side_question_admission, runtime_settings_for_session=side_chat_runtime_settings)
 app.include_router(side_questions.create_side_question_router(

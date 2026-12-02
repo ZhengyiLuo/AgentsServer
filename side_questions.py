@@ -59,7 +59,7 @@ class SideQuestionError(Exception):
 def capability():
     return {"available": True, "version": 2, "native_context": True, "backends": ["codex", "claude"],
             "max_question_chars": MAX_QUESTION_CHARS, "sync": True, "runtime_settings": True, "multiple": True,
-            "delete_conversation": True}
+            "delete_conversation": True, "delete_codex_thread": True}
 
 
 def validate_runtime_settings(value):
@@ -372,14 +372,14 @@ class _NativeConversation:
     timer: object = None
     close_task: asyncio.Task | None = None
 class SideQuestions:
-    def __init__(self, answer=None, *, native_factory=None, storage_path=None, notify=None, admission_check=None, runtime_settings_for_session=None):
+    def __init__(self, answer=None, *, native_factory=None, delete_native_forks=None, storage_path=None, notify=None, admission_check=None, runtime_settings_for_session=None):
         self.answer = answer
         self.native_factory = native_factory
         self.admission_check = admission_check
         self.receipts: dict[tuple[str, str, str], _Receipt] = {}
         self.conversations: dict[tuple[str, str, str], _NativeConversation] = {}
         self.cleanup_tasks: set[asyncio.Task] = set()
-        self.synced = (SyncedSideChats(storage_path, native_factory=native_factory, notify=notify, admission_check=admission_check,
+        self.synced = (SyncedSideChats(storage_path, native_factory=native_factory, delete_native_forks=delete_native_forks, notify=notify, admission_check=admission_check,
                                        runtime_settings_for_session=runtime_settings_for_session)
                        if storage_path is not None else None)
 
@@ -822,7 +822,9 @@ class SyncedSideChats:
     after an app disconnect or an unexpected process exit.
     """
 
-    def __init__(self, path, *, native_factory, notify=None, admission_check=None, runtime_settings_for_session=None):
+    def __init__(self, path, *, native_factory, delete_native_forks=None, notify=None, admission_check=None, runtime_settings_for_session=None):
+        self.delete_native_forks = delete_native_forks
+        self.deletions = {}
         self.runtime_settings_for_session = runtime_settings_for_session
         self.store = SideChatStore(path)
         self.native_factory = native_factory
@@ -919,6 +921,8 @@ class SyncedSideChats:
             if self.admission_check is not None:
                 self.admission_check()
             document = self._load(key)
+            if document.get("_deleting_native"):
+                raise SideQuestionError(409, "Retry deleting this side chat, or clear it to start fresh")
             previous = self.store.receipt(owner, session, request_id)
             if previous is not None:
                 if previous != (side_chat_id, request_digest(question, runtime_settings)) or document["side_chat_id"] != side_chat_id:
@@ -958,6 +962,13 @@ class SyncedSideChats:
         async with self._lock(key):
             document = self._load(key)
             if document["side_chat_id"] != side_chat_id:
+                # Clear can win while Codex is returning the first fork ID. Keep
+                # ownership for a later Delete without binding the new generation
+                # to the old provider. Deleted generations have tombstoned aliases.
+                thread_id = (value.get("codex") or {}).get("thread_id")
+                if thread_id and self.store.key_for_id(*key[:2], side_chat_id) == key:
+                    document.setdefault("_cleared_codex_forks", {})[thread_id] = value.get("parent_id")
+                    self._save(key, document)
                 raise SideQuestionError(409, "Side chat was cleared")
             document["_provider_state"] = value
             settings = value.get("runtime_settings") or {}
@@ -1141,32 +1152,80 @@ class SyncedSideChats:
         cleanup.add_done_callback(self.cleanup_tasks.discard)
         return cleanup
 
+    @staticmethod
+    def _codex_forks(document):
+        # A Clear rotates the native fork. Keep the old IDs associated with this
+        # exact conversation for a later explicit Delete. The global import
+        # exclusion list also contains other chats and is never a deletion list.
+        forks = dict(document.get("_cleared_codex_forks") or {})
+        state = document.get("_provider_state") or {}
+        thread_id = (state.get("codex") or {}).get("thread_id")
+        if thread_id:
+            forks[thread_id] = state.get("parent_id")
+        return forks
+
+    async def _finish_deletion(self, key, side_chat_id, settled, *, delete_native, revision):
+        owner, session = key[:2]
+        await settled
+        if delete_native:
+            # The cancelled opener can still have saved the ID of a fork that
+            # Codex created while we were stopping. Read it after it settles.
+            async with self._lock(key):
+                document = self._load(key)
+                if document["side_chat_id"] != side_chat_id:
+                    raise SideQuestionError(409, "Side chat changed during deletion")
+                forks = self._codex_forks(document)
+                if forks:
+                    try:
+                        await self.delete_native_forks(session, forks)
+                    except Exception:
+                        raise SideQuestionError(502, "Codex could not confirm deletion. Retry deleting this side chat.") from None
+                revision = document["revision"]
+                self.store.delete_conversation(key, revision)
+                self.pending_writes.pop(key, None)
+        if self.notify is not None:
+            with suppress(Exception):
+                await self.notify(session, {"type": "side_chat_updated", "session_id": session, "revision": revision + 1})
+        return await self.list_chats(owner, session)
+
     async def delete_conversation(self, owner, session, side_chat_id):
+        key_with_id = (owner, session, side_chat_id)
         try:
             key = self.store.key_for_id(owner, session, side_chat_id)
             async with self._lock(key):
-                document = self._request_document(key, side_chat_id)
-                if document is None:
-                    # A competing delete can commit while this caller waits
-                    # for the lock. Its tombstone makes this retry idempotent.
-                    self.store.key_for_id(owner, session, side_chat_id)
-                    raise SideQuestionError(409, "Side chat was cleared; refresh the side chat list")
-                self.store.delete_conversation(key, document["revision"])
-                self.pending_writes.pop(key, None)
-                timer = self.timers.pop(key, None)
-                if timer is not None:
-                    timer.cancel()
-                settled = self._retire_conversation(key)
+                job = self.deletions.get(key_with_id)
+                if job is None:
+                    document = self._request_document(key, side_chat_id)
+                    if document is None:
+                        self.store.key_for_id(owner, session, side_chat_id)
+                        raise SideQuestionError(409, "Side chat was cleared; refresh the side chat list")
+                    delete_native = self.delete_native_forks is not None and bool(
+                        self._codex_forks(document) or key in self.tasks or document.get("_deleting_native"))
+                    if delete_native:
+                        # Preserve the chat and native identities through failures, disconnects
+                        # and server restarts. The next Delete retries the same exact forks.
+                        document["_deleting_native"] = True
+                        self._save(key, document)
+                    else:
+                        self.store.delete_conversation(key, document["revision"])
+                    self.pending_writes.pop(key, None)
+                    timer = self.timers.pop(key, None)
+                    if timer is not None:
+                        timer.cancel()
+                    settled = self._retire_conversation(key)
+                    job = asyncio.create_task(self._finish_deletion(key, side_chat_id, settled,
+                        delete_native=delete_native, revision=document["revision"]), name="delete-side-chat")
+                    self.deletions[key_with_id] = job
+                    def done(completed):
+                        self.deletions.pop(key_with_id, None)
+                        if not completed.cancelled():
+                            completed.exception()
+                    job.add_done_callback(done)
         except SideQuestionError as exc:
             if exc.status_code == 410:
                 return await self.list_chats(owner, session)
             raise
-        if self.notify is not None:
-            with suppress(Exception):
-                await self.notify(session, {"type": "side_chat_updated", "session_id": session,
-                                            "revision": document["revision"] + 1})
-        await asyncio.shield(settled)
-        return await self.list_chats(owner, session)
+        return await asyncio.shield(job)
 
     async def clear(self, owner, session, side_chat_id):
         try:
@@ -1182,6 +1241,15 @@ class SyncedSideChats:
                 # A repeated Clear is harmless. A stale device cannot clear a
                 # new conversation it has not seen.
                 return self.public(self._load(key))
+            job = self.deletions.get((owner, session, side_chat_id))
+            if job is not None and not job.done():
+                raise SideQuestionError(409, "Side chat deletion is still in progress")
+            # Clear can recover a tab after an unconfirmed delete. Start a fresh
+            # native generation and retain prior fork IDs for a later Delete.
+            document.pop("_deleting_native", None)
+            forks = self._codex_forks(document)
+            if forks:
+                document["_cleared_codex_forks"] = forks
             document.update(side_chat_id=uuid.uuid4().hex, exchanges=[], last_request_id=None, _provider_state=None)
             document.pop("model", None)
             document.pop("effort", None)
@@ -1211,6 +1279,7 @@ class SyncedSideChats:
         for key in tuple(self.pending_writes):
             with suppress(OSError, sqlite3.Error):
                 self._load(key)
+        await asyncio.gather(*tuple(self.deletions.values()), return_exceptions=True)
         self.store.close()
         # Managed-update retirement can be cancelled before process restart.
         self.stopping = False
@@ -1226,6 +1295,8 @@ class SyncedSideChats:
                 self.timers.pop(key, None)
         handles = [self.handles.pop(key) for key in tuple(self.handles) if key[1] == session]
         await asyncio.gather(*(handle.close() for handle in handles))
+        await asyncio.gather(*(job for (_, parent, _), job in tuple(self.deletions.items()) if parent == session),
+                             return_exceptions=True)
 
     def delete_history(self, session):
         self.store.delete_session(session)

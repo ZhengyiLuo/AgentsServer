@@ -149,6 +149,141 @@ class MultipleSideChatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([chat["side_chat_id"] for chat in listing], [first["side_chat_id"], replacement["side_chat_id"]])
         await self.finish("one")
 
+    async def test_delete_running_tab_retires_only_its_work_and_fences_replays(self):
+        first, second = await self.get(), await self.create()
+        await self.send(first, "r1", "keep working")
+        await self.send(second, "r2", "remove this")
+        url = self.base + "s/second/conversation"
+        denied = await self.client.delete(url, headers={"x-agentsdock-token": "other"})
+        self.assertEqual(denied.status_code, 404)
+        result = await self.client.delete(url)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["side_chats"], [await self.get(first["side_chat_id"])])
+        self.assertEqual(result.json()["side_chats"][0]["exchanges"][0]["status"], "running")
+        self.assertFalse(self.handles[0].closed)
+        self.assertTrue(self.handles[1].closed)
+        self.assertIn(self.handles[1].marker, self.runtime.provider_thread_ids())
+        self.assertEqual(self.notices[-1]["type"], "side_chat_updated")
+        self.assertNotIn("side_chat_id", self.notices[-1])
+        notices = len(self.notices)
+        await self.progress["remove this"]([{"id": "late", "kind": "answer", "text": "gone"}])
+        self.assertEqual(len(self.notices), notices)
+        await self.finish("keep working")
+        await self.runtime.close()
+        self.assertEqual((await self.client.get(self.base + "s/second")).status_code, 410)
+        replay = await self.client.post(self.base + "s", json={"side_chat_id": "second"})
+        self.assertEqual(replay.status_code, 410)
+        late = await self.client.post(self.base, json={"request_id": "r2", "question": "remove this", "side_chat_id": "second"})
+        self.assertEqual(late.status_code, 409)
+        self.assertEqual((await self.client.delete(url)).json()["side_chats"], [await self.get()])
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_delete_default_selects_surviving_running_sibling_and_last_delete_replaces_slot(self):
+        first, second = await self.get(), await self.create()
+        await self.send(first, "r1", "first")
+        await self.send(second, "r2", "second")
+        second = await self.get("second")
+        removed = await self.client.delete(self.base + "s/" + first["side_chat_id"] + "/conversation")
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(removed.json()["side_chats"], [second])
+        self.assertTrue(self.handles[0].closed)
+        self.assertFalse(self.handles[1].closed)
+        self.assertEqual(await self.get(), second)
+        await self.finish("second")
+        await self.runtime.close()
+        self.assertEqual((await self.get())["side_chat_id"], "second")
+        removed_last = await self.client.delete(self.base + "s/second/conversation")
+        self.assertEqual(removed_last.status_code, 200, removed_last.text)
+        [blank] = removed_last.json()["side_chats"]
+        self.assertEqual(blank["exchanges"], [])
+        self.assertNotIn(blank["side_chat_id"], {first["side_chat_id"], second["side_chat_id"]})
+        self.assertNotIn(blank["conversation_id"], {first["conversation_id"], second["conversation_id"]})
+        self.assertEqual(await self.get(), blank)
+        self.assertEqual((await self.client.delete(self.base + "s/second/conversation")).json()["side_chats"], [blank])
+        cleared = await self.client.delete(self.base + "/" + blank["side_chat_id"])
+        self.assertEqual(cleared.json()["conversation_id"], blank["conversation_id"])
+
+    async def test_two_clients_delete_same_generation_while_third_lists(self):
+        owner = hashlib.sha256(b"owner").hexdigest()
+        default, second = await self.get(), await self.create()
+        for target in (second, default):
+            chat_id = target["side_chat_id"]
+            key = self.runtime.synced.store.key_for_id(owner, "main", chat_id)
+            before = (await self.client.get(self.base + "s")).json()["side_chats"]
+            looked_up = asyncio.Event()
+            counts = 0
+            lookup = self.runtime.synced.store.key_for_id
+
+            def seen(*args):
+                nonlocal counts
+                counts += 1
+                if counts == 2:
+                    looked_up.set()
+                return lookup(*args)
+
+            async with self.runtime.synced._lock(key):
+                with patch.object(self.runtime.synced.store, "key_for_id", side_effect=seen):
+                    deletes = [asyncio.create_task(self.client.delete(self.base + "s/" + chat_id + "/conversation"))
+                               for _ in range(2)]
+                    await asyncio.wait_for(looked_up.wait(), 2)
+                listing = asyncio.create_task(self.client.get(self.base + "s"))
+                await asyncio.sleep(0)
+            left, right, listed = await asyncio.gather(*deletes, listing)
+            self.assertEqual(left.status_code, 200, left.text)
+            self.assertEqual(right.status_code, 200, right.text)
+            self.assertEqual(left.json(), right.json())
+            self.assertEqual(listed.status_code, 200, listed.text)
+            after = left.json()["side_chats"]
+            self.assertIn(listed.json()["side_chats"], (before, after))
+            self.assertNotIn(chat_id, [chat["side_chat_id"] for chat in after])
+
+    async def test_provider_finishing_open_after_deletion_is_closed_exactly_once(self):
+        from unittest.mock import AsyncMock
+        second = await self.create()
+        started = asyncio.Event()
+        handle = AsyncMock()
+
+        async def open_native(session, **options):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # Model a native opener that finishes allocating despite cancellation.
+                return handle
+
+        self.runtime.synced.native_factory = open_native
+        result = await self.client.post(self.base, json={"request_id": "r2", "question": "opening",
+                                                        "side_chat_id": second["side_chat_id"]})
+        self.assertEqual(result.status_code, 202, result.text)
+        await asyncio.wait_for(started.wait(), 2)
+        deleted = await self.client.delete(self.base + "s/second/conversation")
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        handle.ask.assert_not_awaited()
+        handle.close.assert_awaited_once()
+        self.assertFalse(self.runtime.synced.handles)
+        self.assertFalse(self.runtime.synced.tasks)
+
+    async def test_stale_delete_after_clear_and_delete_on_storage_failure(self):
+        first = await self.get()
+        await self.send(first, "r1", "first")
+        url = self.base + "s/" + first["side_chat_id"] + "/conversation"
+        with patch.object(self.runtime.synced.store, "delete_conversation", side_effect=sqlite3.OperationalError("full")):
+            result = await self.client.delete(url)
+        self.assertEqual(result.status_code, 503)
+        self.assertFalse(self.handles[0].closed)
+        self.assertEqual((await self.get())["exchanges"][0]["status"], "running")
+        cleared = await self.client.delete(self.base + "/" + first["side_chat_id"])
+        self.assertEqual((await self.client.delete(url)).status_code, 409)
+        self.assertEqual(await self.get(), cleared.json())
+        current_url = self.base + "s/" + cleared.json()["side_chat_id"] + "/conversation"
+        deleted = await self.client.delete(current_url)
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        [blank] = deleted.json()["side_chats"]
+        self.assertNotEqual(blank["conversation_id"], first["conversation_id"])
+        await self.runtime.close()
+        self.assertEqual(await self.get(), blank)
+        self.assertEqual((await self.client.delete(url)).json()["side_chats"], [blank])
+
     async def test_stop_before_extra_chat_post_and_request_ids_cannot_cross_chats(self):
         first, second = await self.get(), await self.create()
         stopped = await self.client.delete(self.base + "/requests/late", params={"side_chat_id": "second"})

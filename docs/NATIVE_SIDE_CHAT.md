@@ -44,17 +44,26 @@ progress, model selection, Stop and Clear remain scoped to the selected side
 chat; opening another chat does not copy a timeline or alter the parent.
 
 - `GET /api/sessions/{session}/side-chats` returns `{session_id, side_chats}`,
-  with full snapshots and the original default conversation first.
+  with full snapshots in creation order, starting with the original default if it exists.
 - `POST /api/sessions/{session}/side-chats` accepts `{}` or a client-generated
   `side_chat_id` and returns a new snapshot. Repeating the same creation ID is
   idempotent while that generation exists; creation does not start a provider.
 - `GET /api/sessions/{session}/side-chats/{side_chat_id}` reads one chat.
 - Existing singular submission and Clear routes accept any selected
-  `side_chat_id`. The singular GET continues returning the original default.
+  `side_chat_id`. The singular GET returns the first surviving conversation.
   Stop accepts optional `?side_chat_id=...`, including when it overtakes POST;
   otherwise its persisted request receipt identifies the target conversation.
 
-Snapshots and `side_chat_updated` invalidations include an opaque
+On servers advertising `side_questions.delete_conversation`,
+`DELETE /api/sessions/{session}/side-chats/{side_chat_id}/conversation`
+removes the selected conversation and returns the updated collection. It stops
+any running request in that conversation and preserves all siblings. Removing
+the last conversation returns one fresh, empty chat for singleton clients.
+Repeating deletion for a removed generation returns the current collection.
+A deletion broadcasts `side_chat_updated` without a `side_chat_id` so other
+clients reload the collection and drop the removed tab.
+
+Snapshots and conversation-specific `side_chat_updated` invalidations include an opaque
 `conversation_id` that stays stable across Clear. `side_chat_id` changes on
 Clear and remains the request-generation fence. Revisions are per conversation.
 Old singleton history and provider references stay in place; additional chats
@@ -72,7 +81,7 @@ answers expose it too. Claude `/btw` continues using its connected parent.
 
 `DELETE /api/sessions/{session}/side-questions/{request}` cancels one request.
 `DELETE /api/sessions/{session}/side-chats/{side_chat}` closes a legacy ephemeral
-side chat; synchronized chats use the singular Clear route above.
+side chat. The synchronized Clear and conversation deletion routes are described above.
 Both are native-operator-only and scoped to the authenticated owner and parent.
 Clear, profile shutdown and server shutdown release owned resources. Synchronized Codex side
 conversations resume their persisted native thread after transport cleanup;

@@ -21,6 +21,8 @@ import json
 import os
 import logging
 import re
+import shutil
+import stat
 import time
 import unicodedata
 import uuid
@@ -43,6 +45,74 @@ from claude_chat_routing import ClaudeChatRouting, NATIVE_CHAT_TOOL_MATCHER
 
 
 logger = logging.getLogger(__name__)
+
+
+def claude_history_deletion_targets(projects_root: Path, session_ids: set[str]) -> list[tuple[str, Path, Path]]:
+    """Resolve only exact native transcripts and their sibling subagent directories."""
+    for session_id in session_ids:
+        if str(uuid.UUID(session_id)) != session_id.lower():
+            raise ValueError("Invalid Claude session ID")
+    from claude_agent_sdk._internal.sessions import _get_projects_dir
+
+    # The import root can be overridden independently from the CLI's writable
+    # store. A missing import must never acknowledge a still-live SDK session.
+    projects = []
+    for root in {projects_root.resolve(), _get_projects_dir().resolve()}:
+        try:
+            projects.extend(root.iterdir())
+        except FileNotFoundError:
+            continue
+    targets = []
+    for session_id in sorted(session_ids):
+        matches = []
+        for project in projects:
+            if not project.is_dir():
+                continue
+            transcript = project / f"{session_id}.jsonl"
+            subagents = project / session_id
+            found = False
+            for path, valid in ((transcript, stat.S_ISREG), (subagents, stat.S_ISDIR)):
+                try:
+                    mode = path.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if project.is_symlink() or not valid(mode):
+                    raise ValueError("Cannot identify an owned Claude session file")
+                found = True
+            if found:
+                matches.append((session_id, transcript, subagents))
+        if len(matches) > 1:
+            raise ValueError("This Claude session ID exists in more than one project")
+        targets.extend(matches)
+    return targets
+
+
+def delete_claude_history_targets(targets: list[tuple[str, Path, Path]]) -> None:
+    """Use the SDK for its native store and honor a separately configured projects root."""
+    from claude_agent_sdk import delete_session
+    from claude_agent_sdk._internal.sessions import _get_projects_dir
+
+    sdk_root = _get_projects_dir().resolve()
+    for session_id, transcript, subagents in targets:
+        use_sdk = transcript.parent.parent == sdk_root
+        if use_sdk:
+            try:
+                delete_session(session_id)
+            except FileNotFoundError:
+                # The SDK skips empty transcripts and cannot recover an orphaned
+                # subagent directory from a previously interrupted deletion.
+                if transcript.exists() and transcript.stat().st_size:
+                    raise
+        if not use_sdk or (transcript.exists() and transcript.stat().st_size == 0):
+            transcript.unlink(missing_ok=True)
+        if subagents.exists():
+            if subagents.is_symlink():
+                raise ValueError("Invalid Claude subagent directory")
+            # The SDK ignores rmtree failures. Complete or surface one before
+            # acknowledging that the whole session has been removed.
+            shutil.rmtree(subagents)
+        if transcript.exists() or subagents.exists():
+            raise OSError("Claude session removal was incomplete")
 
 
 CLAUDE_AGENT_SDK_MIN_VERSION = "0.2.130"

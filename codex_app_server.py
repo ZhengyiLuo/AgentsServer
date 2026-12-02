@@ -2021,7 +2021,7 @@ class CodexAppServerClient:
         return thread
 
     async def delete_thread(self, thread_id: str) -> None:
-        """Permanently remove a newly-created, unexposed provider thread."""
+        """Permanently remove a persisted provider thread and its spawned descendants."""
         thread_id = _require_nonempty_string(thread_id, "thread_id")
         method = "thread/delete"
         _protocol_empty_object(
@@ -2066,6 +2066,7 @@ class CodexAppServerClient:
         thread_id: str,
         *,
         page_size: int = 100,
+        archived: bool = False,
     ) -> list[dict[str, Any]]:
         """Return every persisted subagent descendant of ``thread_id``.
 
@@ -2099,6 +2100,8 @@ class CodexAppServerClient:
                     "subAgentOther",
                 ],
             }
+            if archived:
+                params["archived"] = True
             if cursor is not None:
                 params["cursor"] = cursor
             result = _protocol_object(method, await self.request(method, params))

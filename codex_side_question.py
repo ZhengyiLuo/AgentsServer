@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from contextlib import suppress
+from graphlib import CycleError, TopologicalSorter
 import json
 from pathlib import Path
 import tempfile
@@ -128,33 +129,62 @@ async def _verify_isolated_protocol(executable: str, temporary: str, env: dict):
     await _verify_protocol(executable, temporary, env, require_empty_environments=True)
 
 
-async def delete_saved_codex_side_forks(forks, *, executable, env):
-    """Delete locally saved child rollouts through Codex, including after restart."""
+async def delete_saved_codex_side_forks(forks, *, executable, env, protected=()):
+    await delete_saved_codex_threads((), forks, executable=executable, env=env, protected=protected)
+
+
+async def delete_saved_codex_threads(roots, forks, *, executable, env, protected=()):
+    """Delete the requested roots and owned forks, preserving independently attached chats."""
     # This private process uses the same native storage as the side-chat process.
     # History management needs neither inference nor a custom endpoint credential.
     with tempfile.TemporaryDirectory(prefix="agentsdock-side-delete-") as temporary:
         client = CodexAppServerClient(executable, cwd=temporary, env_factory=lambda: isolated_environment(env))
         try:
-            identities = (*forks.keys(), *forks.values())
+            targets = tuple(dict.fromkeys((*forks, *roots)))
+            identities = (*targets, *forks.values())
             if any(not isinstance(value, str) or not value.strip() for value in identities) or set(forks).intersection(forks.values()):
                 raise SideQuestionError(502, "Invalid native side-chat identity")
-            # Validate every retained generation before the first destructive RPC.
-            for thread_id, parent_id in forks.items():
+            # A parked root may itself fork another root (for example after an
+            # endpoint switch). Codex rejects deleting any referenced parent.
+            order = TopologicalSorter({tid: () for tid in targets})
+            for thread_id in targets:
                 try:
                     metadata = await client.read_thread(thread_id, include_turns=False)
                 except CodexAppServerRequestError as exc:
                     if exc.code != -32600 or exc.error.get("message") != f"thread not loaded: {thread_id}":
                         raise
-                    # thread/read has no dedicated absence result. Let thread/delete
-                    # confirm the same ID, including after a lost acknowledgement.
-                else:
-                    if metadata.get("id") != thread_id or metadata.get("forkedFromId") != parent_id:
-                        raise SideQuestionError(502, "Codex returned a different side-chat fork")
-            for thread_id in forks:
+                    # Only thread/delete provides a definitive absence result.
+                    continue
+                if metadata.get("id") != thread_id:
+                    raise SideQuestionError(502, "Codex returned a different thread.")
+                parent_id = metadata.get("forkedFromId")
+                if thread_id in forks and parent_id != forks[thread_id]:
+                    raise SideQuestionError(502, "Codex returned a different side-chat fork")
+                if parent_id in targets:
+                    order.add(parent_id, thread_id)
+            try:
+                deletion_order = tuple(order.static_order())
+            except CycleError as exc:
+                raise SideQuestionError(502, "Codex reported inconsistent fork ancestry.") from exc
+            protected = set(protected)
+            if protected.intersection(targets):
+                raise SideQuestionError(409, "Another chat uses this Codex thread. Its history was kept.")
+            if protected:
+                for thread_id in targets:
+                    for archived in (False, True):
+                        descendants = await client.list_descendant_threads(thread_id, archived=archived)
+                        if any(child["id"] in protected for child in descendants):
+                            raise SideQuestionError(409, "Another chat uses a Codex subagent this deletion would remove. Its history was kept.")
+            for thread_id in deletion_order:
                 try:
                     await client.delete_thread(thread_id)
                 except CodexAppServerRequestError as exc:
-                    if exc.code != -32600 or exc.error.get("message") != f"no rollout found for thread id {thread_id}":
+                    message = exc.error.get("message") if isinstance(exc.error, dict) else None
+                    if exc.code == -32601:
+                        raise SideQuestionError(409, "This Codex installation does not support deleting history. Update Codex, or remove the AgentsDock chat only.") from exc
+                    if message == f"cannot delete thread {thread_id}: forked history still references it":
+                        raise SideQuestionError(409, "A separate Codex fork still uses this history. Delete the dependent fork first, or remove this chat from AgentsDock only.") from exc
+                    if exc.code != -32600 or message != f"no rollout found for thread id {thread_id}":
                         raise
         finally:
             await client.close()

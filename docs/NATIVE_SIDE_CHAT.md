@@ -63,16 +63,29 @@ Repeating deletion for a removed generation returns the current collection.
 A deletion broadcasts `side_chat_updated` without a `side_chat_id` so other
 clients reload the collection and drop the removed tab.
 
-With `side_questions.delete_codex_thread`, an explicit tab deletion calls
-Codex `thread/delete` for the native forks recorded for that conversation.
-Codex also removes their spawned subagents. The server keeps the tab until
-Codex confirms deletion or reports that the specified rollout is already gone.
-A failed provider request can be retried. Clear starts a fresh generation
-in the same tab and retains its previous fork ID for a future Delete. Older
-servers did not record which tab owned forks abandoned by a previous Clear.
-Claude uses the parent's native `/btw` operation, so there is no independent
-Claude session to remove. The ordinary sidebar action **Delete from AgentsDock**
-continues to keep the main chat's provider history.
+Servers advertising `side_questions.delete_scope` let the desktop choose the
+scope explicitly. The default `DELETE .../conversation/local` removes the tab
+from AgentsDock and keeps its native history. Selecting **Also delete from
+Codex** uses `DELETE .../conversation/provider` to remove the tab’s saved
+Codex forks, including recorded generations from before a Clear. Codex removes
+their spawned subagents. The tab stays available for retry if Codex cannot
+confirm removal. A repeat request confirms the scope chosen by the first
+client. Clear beside Send empties the tab and keeps it open. Claude side chats
+use the parent’s native `/btw` connection and have no separate Claude session.
+
+The legacy unsuffixed route retains the behavior advertised by the server.
+On a server with `delete_codex_thread` and no `delete_scope`, it removes the
+saved Codex forks along with the tab. Older servers did not record which tab
+owned a fork abandoned by a previous Clear.
+
+For a whole chat, the sidebar defaults to removing its AgentsDock copy.
+With the `provider_history_delete` capability, selecting provider deletion
+uses `POST /api/sessions/{session}/delete-with-provider`. The server removes
+its recorded Codex and Claude histories, including retained side forks whose
+tabs were previously removed locally. An independently attached provider
+conversation is preserved. Successful deletion returns
+`provider_history_deleted: true`. The ordinary session DELETE keeps provider
+history.
 
 Snapshots and conversation-specific `side_chat_updated` invalidations include an opaque
 `conversation_id` that stays stable across Clear. `side_chat_id` changes on

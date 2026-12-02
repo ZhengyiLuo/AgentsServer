@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sqlite3
 import stat
 import sys
 
@@ -177,7 +178,44 @@ def provider_session_keys(session: dict, default_backend: str = "claude") -> set
     return keys
 
 
-def other_instance_provider_keys(current_state: Path, *, registry: Registry | None = None) -> set[tuple[str, str]]:
+def deletion_owner_keys(session: dict, default_backend: str) -> set[tuple[str, str]]:
+    """Include a distinct live legacy ID and generations previously bound to this chat."""
+    keys = provider_session_keys(session, default_backend)
+    backend = str(session.get("backend") or default_backend).lower()
+    for field in ("session_id", "provider_session_id"):
+        value = session.get(field)
+        if isinstance(value, str) and value.strip():
+            keys.add((backend, value.strip()))
+    for item in session.get("codex_rotated_threads") or ():
+        if isinstance(item, dict) and isinstance(item.get("thread_id"), str) and item["thread_id"]:
+            keys.add(("codex", item["thread_id"]))
+    for provider, values in (session.get("_retired_provider_history") or {}).items():
+        if isinstance(values, list):
+            keys.update((provider, value) for value in values if isinstance(value, str) and value)
+    # A Claude fork resumes the parent's ID until the SDK materializes its own
+    # session. Even a legacy row with that ID in a binding does not own it.
+    source = session.get("fork_from")
+    if isinstance(source, str):
+        keys.discard(("claude", source))
+    return keys
+
+
+def protected_provider_keys(session: dict, default_backend: str) -> set[tuple[str, str]]:
+    keys = deletion_owner_keys(session, default_backend)
+    source = session.get("fork_from")
+    if isinstance(source, str) and source:
+        keys.add(("claude", source))
+    return keys
+
+
+def retain_provider_generation(session: dict, provider: str, provider_id: str | None) -> None:
+    if isinstance(provider_id, str) and provider_id and provider_id != session.get("fork_from"):
+        retained = session.setdefault("_retired_provider_history", {}).setdefault(provider, [])
+        if provider_id not in retained:
+            retained.append(provider_id)
+
+
+def other_instance_provider_keys(current_state: Path, *, registry: Registry | None = None, for_deletion: bool = False) -> set[tuple[str, str]]:
     """Read installed instances' indexes, never transcripts or another service API.
 
     Stopped services and archived chats still own their provider IDs. Removed
@@ -204,6 +242,14 @@ def other_instance_provider_keys(current_state: Path, *, registry: Registry | No
             raise ValueError(f"{instance.name}: unsafe state binding.")
         if state == current_state:
             continue  # The current process has the authoritative in-memory map.
+        if for_deletion:
+            from side_questions import SideChatStore
+            side_index = state / "side_chats.sqlite3"
+            check_path(side_index, registry.home)
+            try:
+                keys.update(("codex", tid) for tid in SideChatStore(side_index).provider_thread_ids())
+            except sqlite3.Error as exc:
+                raise ValueError(f"{instance.name}: unreadable side-chat index.") from exc
         check_path(state / "sessions.json", registry.home)
         try:
             data = read_regular(state / "sessions.json", max_bytes=min(MAX_IMPORT_INDEX_BYTES, remaining))
@@ -214,8 +260,9 @@ def other_instance_provider_keys(current_state: Path, *, registry: Registry | No
         if not isinstance(sessions, dict) or any(not isinstance(row, dict) for row in sessions.values()):
             raise ValueError(f"{instance.name}: invalid sessions index.")
         default_backend = config.get("AGENTSDOCK_BACKEND") or config.get("ZENITHBOT_BACKEND") or "claude"
+        read_keys = protected_provider_keys if for_deletion else provider_session_keys
         for session in sessions.values():
-            keys.update(provider_session_keys(session, default_backend))
+            keys.update(read_keys(session, default_backend))
     return keys
 
 

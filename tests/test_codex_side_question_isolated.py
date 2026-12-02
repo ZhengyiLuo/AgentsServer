@@ -97,26 +97,35 @@ class ConfigurationTests(unittest.TestCase):
 
 class DeleteSavedForkTests(unittest.IsolatedAsyncioTestCase):
     async def test_parked_or_imported_main_thread_prevents_any_native_deletion(self):
-        # Exercise the production guard without booting the server or loading
-        # the developer's configured state.
         import ast
-        from typing import Any
+        from contextlib import nullcontext
+        import asyncio
+        import local_session_ownership
         source = Path(__file__).parents[1] / "agent_server.py"
-        selected = [node for node in ast.parse(source.read_text()).body
-                    if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) and node.name in
-                    {"delete_side_chat_native_forks", "session_references_codex_thread"}]
-        scope = {"Any": Any, "CODEX_BIN": "codex", "runner_env": dict, "side_questions": SimpleNamespace(SideQuestionError=SideQuestionError),
-                 "DEFAULT_BACKEND": "codex", "BACKEND_CODEX": "codex",
+        selected = [node for node in ast.parse(source.read_text()).body if isinstance(node, ast.AsyncFunctionDef)
+                    and node.name in {"delete_side_chat_native_forks", "protected_provider_history"}]
+        scope = {"asyncio": asyncio, "CODEX_BIN": "codex", "runner_env": dict, "DEFAULT_BACKEND": "codex",
+                 "BACKEND_CODEX": "codex", "local_session_ownership": local_session_ownership,
+                 "local_history_import_guard": nullcontext, "other_local_instance_provider_keys": lambda **kwargs: {("codex", "foreign")},
+                 "SIDE_QUESTIONS": SimpleNamespace(provider_thread_ids=lambda: {"side", "sibling"}),
                  "STORE": SimpleNamespace(sessions={"one": {"backend": "claude", "session_id": "claude", "codex_thread_id": "parked"},
-                                                   "two": {"backend": "codex", "session_id": "active", "codex_thread_id": "another"}})}
+                                                    "two": {"backend": "codex", "session_id": "active", "codex_thread_id": "another"}})}
         exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), "exec"), scope)
-        with patch.object(adapter, "delete_saved_codex_side_forks", new_callable=AsyncMock) as native:
-            for protected in ("parked", "active", "another"):
-                with self.assertRaises(SideQuestionError):
+        client = AsyncMock()
+        client.read_thread.side_effect = lambda tid, **kwargs: {"id": tid, "forkedFromId": "parent"}
+        client.list_descendant_threads.return_value = []
+        with patch.object(adapter, "CodexAppServerClient", return_value=client):
+            for protected in ("parked", "active", "another", "foreign"):
+                with self.subTest(protected=protected), self.assertRaises(SideQuestionError):
                     await scope["delete_side_chat_native_forks"]("one", {"side": "parent", protected: "parent"})
-            native.assert_not_awaited()
+            client.delete_thread.assert_not_awaited()
+            client.list_descendant_threads.return_value = [{"id": "sibling"}]
+            with self.assertRaises(SideQuestionError):
+                await scope["delete_side_chat_native_forks"]("one", {"side": "parent"})
+            client.delete_thread.assert_not_awaited()
+            client.list_descendant_threads.return_value = []
             await scope["delete_side_chat_native_forks"]("one", {"side": "parent"})
-            native.assert_awaited_once_with({"side": "parent"}, executable="codex", env={})
+            client.delete_thread.assert_awaited_once_with("side")
 
     async def test_check_child_lineage_and_require_specific_native_acknowledgement(self):
         from codex_app_server import CodexAppServerRequestError

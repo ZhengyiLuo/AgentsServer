@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock
 
+from claude_history_repair import is_claude_update_continuation_start
 from tests.test_codex_goal_history_isolated import SOURCE, load_projection, source_user
 
 
@@ -42,6 +43,7 @@ def projection():
     ), *selected], type_ignores=[]))
     ns.update({
         "os": os, "defaultdict": defaultdict,
+        "is_claude_update_continuation_start": is_claude_update_continuation_start,
         "HISTORY_SYNC_CURSOR_VERSION": 1, "HISTORY_SYNC_EVENT_SCAN_LIMIT": 400,
         "MAX_WORKSPACE_PATH_CHARS": 4096, "MAX_LOCAL_TRANSCRIPT_BYTES": 100_000_000,
         "MAX_LOCAL_TRANSCRIPT_LINE_BYTES": 4 * 1024 * 1024,

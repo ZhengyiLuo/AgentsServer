@@ -123,10 +123,26 @@ class InstallationLock:
             os.fsync(fd)
         finally:
             os.close(fd)
-        info = self.path.lstat()
-        if (info.st_dev, info.st_ino) != self.identity:
-            raise RuntimeError("installation lock path changed")
-        self.path.rmdir()
+        # Unlinking our PID releases ownership. A contender may now atomically
+        # replace the empty directory, so a different/missing path is a normal
+        # handoff, not a failed release. Never unlink a successor's PID.
+        try:
+            info = self.path.lstat()
+            if (info.st_dev, info.st_ino) == self.identity:
+                try:
+                    self.path.rmdir()
+                except OSError as exc:
+                    # A populated successor may win between lstat and rmdir.
+                    # rmdir cannot remove that owned directory; other failures
+                    # (permissions, symlinks, I/O) must still be reported.
+                    if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                        current = self.path.lstat()
+                        if (current.st_dev, current.st_ino) == self.identity:
+                            raise
+                    elif exc.errno != errno.ENOENT:
+                        raise
+        except FileNotFoundError:
+            pass
         files._fsync_directory(self.root)
         self.identity = None
 

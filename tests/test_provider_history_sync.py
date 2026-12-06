@@ -1355,6 +1355,48 @@ class ClaudeHistoryMessageIdentityTests(unittest.TestCase):
         self.assertEqual(self.cursor(items), ([], len(self.events)))
         self.assertEqual(self.initial(items), [])
 
+    def test_update_continuation_does_not_block_owned_reply_and_queued_exchange(self):
+        items = self.wake_sequence(
+            purpose="server_update_continuation", metadata_only=False,
+            provider_user_authored=False, queued_id="queued_" + "a" * 16,
+            provider_input_sha256="b" * 64,
+        )
+        self.assertEqual(self.cursor(items), ([], len(self.events)))
+        self.assertEqual(self.initial(items), [])
+        # Identical later human text and distinct provider output remain real.
+        repeat = user("Next request")
+        later = self.source("Next reply", message_id="distinct-later-message")
+        self.assertEqual(self.cursor([*items, repeat, later]), ([repeat, later], len(self.events)))
+        self.assertEqual(self.cursor(items[:1]), ([], 4))
+        self.assertEqual(self.cursor(items[1:], after=4), ([], len(self.events)))
+
+        # Lifecycle provenance does not itself hide provider input. That input
+        # still reaches the exact source/run/checkpoint filter unchanged.
+        internal = user("Continuing after server update")
+        self.assertEqual(self.cursor([internal, *items]), ([internal], len(self.events)))
+
+    def test_update_continuation_requires_generated_provenance(self):
+        for overrides in (
+            {"provider_generated": False}, {"provider_user_authored": True},
+            {"prompt": "Real user text"}, {"file_ids": ["file"]},
+            {"imported": True}, {"backend": "codex"},
+            {"queued_id": "ordinary-queue"}, {"provider_input_sha256": "invalid"},
+            *({key: "human-request"} for key in (
+                "client_request_id", "client_user_message_id", "clientUserMessageId", "client_id", "clientId")),
+        ):
+            with self.subTest(overrides=overrides):
+                self.wake_sequence(**{
+                    "purpose": "server_update_continuation", "metadata_only": False,
+                    "provider_generated": True, "provider_user_authored": False,
+                    "queued_id": "queued_" + "a" * 16, "provider_input_sha256": "b" * 64,
+                    **overrides,
+                })
+                keys, _, _ = agent_server.history_timeline_message_keys(
+                    "test-chat", timeline_after_seq=1, timeline_through_seq=len(self.events),
+                    tail=False, include_imported=True,
+                )
+                self.assertEqual(keys[0][0], 2)
+
     def test_active_goal_between_owned_messages_is_preserved_once(self):
         items = self.wake_sequence()
         goal = user("/goal Finish the current task")

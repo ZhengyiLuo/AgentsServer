@@ -141,6 +141,23 @@ def _async_delivery_identity(event: dict) -> tuple | None:
     return pair, message, source, target
 
 
+def is_claude_update_continuation_start(event: dict) -> bool:
+    """Recognize a generated lifecycle start, not a visible user-message credit.
+
+    This alone is never proof for hiding native transcript content. The import
+    filter still requires its exact source, run and checkpoint correlation.
+    """
+    return (
+        event.get("type") == "turn_started"
+        and event.get("backend") == "claude"
+        and event.get("purpose") == "server_update_continuation"
+        and event.get("imported") is not True
+        and not event.get("file_ids")
+        and not event.get("client_request_id")
+        and _mailbox_wake_identity(event) is not None
+    )
+
+
 def _mailbox_wake_identity(event: dict) -> tuple | None:
     # Both forms are internal inputs. The exact native source, run ownership,
     # and checkpoint still have to match before either one can be hidden.

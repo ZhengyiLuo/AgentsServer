@@ -170,7 +170,12 @@ from agentsdock_team_hub.store import (
 from agentsdock_team_hub.secure_peer import SecurePeerError
 from secure_peer_runtime import SECURE_PEER_HEARTBEAT_SECONDS, SecurePeerRuntime
 from team_mail_websocket import serve_team_mail_hints
-from claude_history_repair import ClaudeMetadataRepairCache, enrich_interruption_origins, filter_native_claude_mailbox_wake_items
+from claude_history_repair import (
+    ClaudeMetadataRepairCache,
+    enrich_interruption_origins,
+    filter_native_claude_mailbox_wake_items,
+    is_claude_update_continuation_start,
+)
 from codex_history_repair import (
     CodexGoalHistoryRepairCache, CodexNativeHistoryRepairCache, CodexNativeHistoryProofUnavailable,
     codex_public_item_origin, filter_native_codex_history_items,
@@ -50103,6 +50108,12 @@ def history_timeline_message_keys(
                 if len(provider_runs) > maximum:
                     provider_runs.pop(next(iter(provider_runs)))
             before_window = raw_seq <= after_seq
+            if is_claude_update_continuation_start(event):
+                # Managed-update recovery sends a proven internal provider input
+                # but displays no user message. An empty credit would strand
+                # every owned reply/queued exchange after this lifecycle start.
+                # Native input removal remains subject to the exact import proof.
+                continue
             if (event_type == "turn_started" and event.get("backend") == BACKEND_CLAUDE
                     and event.get("purpose") == "provider_background_wake"
                     and event.get("metadata_only") is True

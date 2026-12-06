@@ -3409,10 +3409,23 @@ elif action == "release":
         os.fsync(directory_descriptor)
     finally:
         os.close(directory_descriptor)
-    linked = lock.lstat()
-    if (linked.st_dev, linked.st_ino) != expected:
-        raise RuntimeError("AgentsServer install lock ownership changed")
-    os.rmdir(lock)
+    # Once our PID is durably unlinked, an atomic acquisition can replace the
+    # empty directory. Retire only the still-linked empty predecessor; never
+    # remove a successor's PID or report a legitimate handoff as a failure.
+    try:
+        linked = lock.lstat()
+        if (linked.st_dev, linked.st_ino) == expected:
+            try:
+                os.rmdir(lock)
+            except OSError as exc:
+                if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                    current = lock.lstat()
+                    if (current.st_dev, current.st_ino) == expected:
+                        raise
+                elif exc.errno != errno.ENOENT:
+                    raise
+    except FileNotFoundError:
+        pass
     for _ in range(3):
         try:
             fsync_directory(root)

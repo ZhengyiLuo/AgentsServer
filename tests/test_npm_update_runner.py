@@ -50,7 +50,8 @@ class NpmUpdateRunnerTests(unittest.TestCase):
     def manifest(self, content=b"payload"):
         return {
             "schema": 2, "distribution": "npm", "version": self.version,
-            "track": "beta", "prerelease": True, "api_contract_version": 28,
+            "track": update_runner.release_track(self.version),
+            "prerelease": update_runner.version_is_prerelease(self.version), "api_contract_version": 28,
             "commit": "a" * 40,
             "npm": {"name": "@agentsdock/server", "version": self.version,
                     "integrity": "sha512-" + base64.b64encode(hashlib.sha512(content).digest()).decode()},
@@ -208,6 +209,45 @@ class NpmUpdateRunnerTests(unittest.TestCase):
                     patch.object(update_runner, "server_health_snapshot", return_value={**health, **changed}), \
                     self.assertRaises(RuntimeError):
                 update_runner.assert_post_update_identity(7850, **arguments)
+
+    def test_detached_npm_runner_allows_forward_channel_changes_only(self):
+        cases = [
+            ("1.0.12-beta.13", "1.0.14", "stable", None),
+            ("1.0.14-beta.1", "1.0.14", "stable", None),
+            ("1.0.11", "1.0.14-beta.1", "beta", None),
+            ("1.0.15-beta.1", "1.0.14", "stable", "newer signed release"),
+            ("1.0.14", "1.0.14-beta.1", "beta", "newer signed release"),
+            ("1.0.14", "1.0.14", "stable", "newer signed release"),
+            ("", "1.0.14", "stable", "newer signed release"),
+            ("1.0.12-beta.13", "1.0.14", "beta", "track does not match"),
+        ]
+        for index, (current, target, track, error) in enumerate(cases):
+            with self.subTest(current=current, target=target, track=track):
+                self.version = target
+                content = self.archive()
+                status_file = self.root / f"transition-{index}.json"
+                status_file.write_text(json.dumps({"update_id": "transition-test", "phase": "starting",
+                    "_npm_release": self.envelope(self.manifest(content))}))
+                args = argparse.Namespace(status_file=str(status_file), public_key=str(self.key), port=7853,
+                    bind="127.0.0.1", expected_version=target, current_version=current, track=track,
+                    npm_descriptor=True, expected_server_identity="test-server", update_id="transition-test")
+                with patch.object(update_runner, "check_release") as legacy, \
+                        patch.object(update_runner, "download_npm_archive", return_value=content) as download, \
+                        patch.object(update_runner, "wait_for_server_idle") as idle, \
+                        patch.object(update_runner, "run_installer") as install, \
+                        patch.object(update_runner, "assert_post_update_identity") as identity:
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            update_runner.run_update(args)
+                        download.assert_not_called()
+                        install.assert_not_called()
+                    else:
+                        update_runner.run_update(args)
+                        idle.assert_called_once()
+                        install.assert_called_once()
+                        self.assertEqual(identity.call_args.kwargs["expected_server_version"], target)
+                        self.assertEqual(json.loads(status_file.read_text())["phase"], "complete")
+                    legacy.assert_not_called()
 
 
 if __name__ == "__main__":

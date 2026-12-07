@@ -1495,8 +1495,8 @@ def run_update(args: argparse.Namespace) -> None:
         if admitted.get("update_id") != update_id or admitted.get("phase") not in RUNNER_OWNED_ACTIVE_PHASES:
             raise RuntimeError("signed npm release is not owned by this update")
         manifest = verify_npm_release_envelope(admitted.get("_npm_release"), public_key, expected_version=expected_version)
-        if manifest["track"] != track or release_track(current_version) != track:
-            raise RuntimeError("automatic npm updates cannot change release channels")
+        if manifest["track"] != track:
+            raise RuntimeError("signed npm release track does not match this update")
     else:
         manifest = check_release(
             public_key,
@@ -1509,6 +1509,13 @@ def run_update(args: argparse.Namespace) -> None:
         raise RuntimeError(
             f"resolved signed release is {version}, not {expected_version}"
         )
+    # App-paired npm updates may move between beta and stable, but cannot use
+    # the manual legacy channel-exit exception to downgrade a server. Apply
+    # this to both detached legacy-layout and prepared split-service runners.
+    if manifest.get("schema") == 2 and (
+        not current_version or version_key(version) <= version_key(current_version)
+    ):
+        raise RuntimeError("automatic npm updates require a newer signed release")
     if current_version and not release_transition_allowed(current_version, version, track):
         raise RuntimeError(
             f"resolved release {version} is not newer than installed version {current_version}; "

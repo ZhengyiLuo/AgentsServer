@@ -190,6 +190,24 @@ class PerChatTests(unittest.IsolatedAsyncioTestCase):
         await self.ns["update_session"](normal["id"], self.ns["UpdateSessionRequest"](codex_provider="default"))
         self.assertEqual(self.ns["STORE"].sessions[normal["id"]]["codex_provider"], "default")
 
+    async def test_explicit_route_and_model_edit_on_existing_connection_retains_live_owner(self):
+        for provider in ("default", "custom"):
+            with self.subTest(provider=provider):
+                session = await self.ns["STORE"].create(self.ns["CreateSessionRequest"](codex_provider=provider))
+                sid = session["id"]
+                if provider == "default":
+                    session.pop("codex_provider")  # Before explicit per-chat providers.
+                self.ns["BUSY_SESSIONS"].add(sid)
+                request = self.ns["UpdateSessionRequest"](codex_provider=provider, model="next-model")
+                for _ in range(2):
+                    public = (await self.ns["update_session"](sid, request))["session"]
+                    self.assertEqual(public["model"], "next-model")
+                    self.assertFalse(public["codex_provider_control"]["pending"])
+                self.assertNotIn("_codex_provider_pending", session)
+                self.assertNotIn("_codex_provider_switched", session)
+                self.ns["release_idle_codex_manager_session"].assert_not_awaited()
+                self.ns["prepare_codex_provider_context"].assert_not_awaited()
+
     async def test_active_first_turn_reservation_fences_provider_change_before_native_id(self):
         normal = await self.create()
         self.ns["BUSY_SESSIONS"].add(normal["id"])

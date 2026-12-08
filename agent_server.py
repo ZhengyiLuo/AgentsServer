@@ -10385,6 +10385,9 @@ class SessionStore:
             if reconcile_session_agent_notifications(session_id, sess):
                 runtime_changed = True
             backend = str(sess.get("backend") or DEFAULT_BACKEND).strip().lower()
+            if (backend == BACKEND_CODEX and sess.get("_codex_provider_pending")
+                    and codex_provider.reconcile_unchanged_connection(sess)):
+                runtime_changed = True
             if not sess.get("gemini_permission_mode"):
                 sess["gemini_permission_mode"] = "default"
                 runtime_changed = True
@@ -11224,14 +11227,13 @@ class SessionStore:
                     and ("codex_provider" in patch or previous_provider_runtime.get("_codex_provider_pending"))):
                 desired = codex_provider.runtime_selection(runtime_preview)
                 active_runtime = codex_provider.runtime_selection(previous_provider_runtime)
-                sess.update(active_runtime)
-                if desired != active_runtime:
+                if codex_provider.connection_identity(desired) != codex_provider.connection_identity(active_runtime):
+                    sess.update(active_runtime)
                     sess["_codex_provider_pending"] = desired
                     if "codex_provider" in patch and (sess.get("_codex_provider_context") or {}).get("status") == "failed":
                         sess.pop("_codex_provider_context", None)
                 else:
-                    sess.pop("_codex_provider_pending", None)
-                    sess.pop("_codex_provider_context", None)
+                    codex_provider.apply_selection(sess, desired)
             # Ordinary/queued turns re-save their backend and may repeat model
             # or provider selections. Only an actual runtime change invalidates
             # the in-flight title; cancelling a no-op consumes its sole attempt.
@@ -56519,19 +56521,28 @@ async def prepare_codex_login_turn(session: dict[str, Any]) -> None:
     """Pre-admission handoff under the chat lock, before message acceptance."""
     if CODEX_TRANSPORT == CODEX_TRANSPORT_EXEC:
         return
-    if await apply_codex_provider_when_idle(str(session.get("id") or ""), ignore_task=asyncio.current_task()):
-        current = STORE.sessions.get(str(session.get("id") or ""))
+    session_id = str(session.get("id") or "")
+    if await apply_codex_provider_when_idle(session_id, ignore_task=asyncio.current_task()):
+        current = STORE.sessions.get(session_id)
         if current is not None:
             session.update(codex_provider.runtime_selection(current))
             session.pop("_codex_provider_pending", None)
-    current = STORE.sessions.get(str(session.get("id") or "")) or session
+    current = STORE.sessions.get(session_id) or session
+    recovery = current.get("_codex_provider_unarchive_pending")
+    if (recovery and session_codex_thread_id(current) in recovery
+            and not current.get("_codex_provider_pending")
+            and session_id not in BUSY_SESSIONS and ACTIVE.get(session_id) is None):
+        # Admission needs its own rollout. A failed descendant restoration
+        # stays in the archive journal and never fences the parent turn.
+        manager = await codex_app_server_manager(current)
+        if not codex_manager_session_busy(manager, session_id, ignore_task=asyncio.current_task()):
+            await release_codex_provider_writers(manager, session_id, [], parent_recovery_only=True)
     if (isinstance(current.get("_codex_provider_pending"), dict)
             and (current.get("_codex_provider_context") or {}).get("status") == "failed"):
         raise HTTPException(409, "Codex could not prepare this chat's context on the current endpoint. Select the requested connection again to retry; the chat and draft are retained.")
     if codex_provider.session_choice(session.get("codex_provider")) == "custom":
         return
     await refresh_codex_app_server_login(source="turn_admission")
-    session_id = str(session.get("id") or "")
     manager = existing_codex_app_server_manager(session)
     if getattr(manager, "_agentsdock_login_superseded", False) is not True:
         return
@@ -62245,6 +62256,14 @@ async def apply_codex_subagent_limit_when_idle(
         return False
 
 
+def codex_provider_archives_to_retry(manager: CodexAppServerManager | None, session: dict) -> bool:
+    recovery = session.get("_codex_provider_unarchive_pending")
+    if not recovery or manager is None:
+        return False
+    failed = getattr(manager, "_agentsdock_failed_archive_recoveries", {})
+    return failed.get(session["id"]) != tuple(recovery)
+
+
 def schedule_codex_subagent_limit_application(session_id: str) -> None:
     if CODEX_MANAGER_CLOSING:
         return
@@ -62260,6 +62279,8 @@ def schedule_codex_subagent_limit_application(session_id: str) -> None:
     manager = existing_codex_app_server_manager(sess)
     thread_id = str(session_provider_id(sess) or "")
     pending_provider = isinstance(sess.get("_codex_provider_pending"), dict)
+    pending_provider = pending_provider or (bool(sess.get("_codex_provider_unarchive_pending"))
+        and codex_provider_archives_to_retry(manager, sess))
     if not pending_provider and (manager is None or not thread_id or not manager.is_thread_loaded(thread_id)):
         return
     applied = codex_applied_subagent_limit(manager, sess)
@@ -62301,6 +62322,22 @@ async def apply_pending_codex_subagent_limit(session_id: str) -> None:
                     return
                 retain_codex_manager_caller(manager, session_id)
                 thread_id = str(session_provider_id(sess) or "")
+                if (sess.get("_codex_provider_unarchive_pending") and codex_provider_archives_to_retry(manager, sess)
+                        and not codex_manager_session_busy(manager, session_id, ignore_task=asyncio.current_task())
+                        and not any(manager.active_turn(thread) is not None
+                                    for thread in (thread_id, *sess["_codex_provider_unarchive_pending"]))):
+                    try:
+                        await release_codex_provider_writers(manager, session_id, [])
+                    except Exception as exc:
+                        # Native callbacks can wake this worker again. A failed
+                        # marker set retries on explicit reload, a real handoff
+                        # or a fresh manager, never for each subsequent send.
+                        failed = getattr(manager, "_agentsdock_failed_archive_recoveries", None)
+                        if failed is None:
+                            failed = manager._agentsdock_failed_archive_recoveries = {}
+                        failed[session_id] = tuple(sess.get("_codex_provider_unarchive_pending") or ())
+                        logger.warning("Codex archive restoration deferred session=%s error_type=%s",
+                            session_id, type(exc).__name__)
                 if not thread_id:
                     return
                 await pin_codex_app_server_thread(thread_id, manager)
@@ -86125,7 +86162,9 @@ async def broadcast_codex_provider_changed(session_id: str) -> None:
         })
 
 
-async def release_codex_provider_writers(manager: CodexAppServerManager, session_id: str, threads: list[str]) -> None:
+async def release_codex_provider_writers(
+    manager: CodexAppServerManager, session_id: str, threads: list[str], *, parent_recovery_only: bool = False,
+) -> None:
     """Release the idle parent writer and restore its native descendant tree.
 
     Native archive recursively moves descendants, but unarchive restores one
@@ -86138,6 +86177,8 @@ async def release_codex_provider_writers(manager: CodexAppServerManager, session
         return
     parent_id = session_codex_thread_id(session)
     recovery = list(dict.fromkeys(session.get("_codex_provider_unarchive_pending") or []))
+    if parent_recovery_only:
+        recovery = [thread for thread in recovery if thread == parent_id]
 
     async def restore(thread_id: str) -> None:
         try:
@@ -86168,16 +86209,36 @@ async def release_codex_provider_writers(manager: CodexAppServerManager, session
                     or not await asyncio.to_thread(unarchived_rollout_exists)):
                 raise
         async with STORE._lock:
-            remaining = [value for value in session.get("_codex_provider_unarchive_pending") or [] if value != thread_id]
+            previous = session.get("_codex_provider_unarchive_pending") or []
+            remaining = [value for value in previous if value != thread_id]
             if remaining:
                 session["_codex_provider_unarchive_pending"] = remaining
             else:
                 session.pop("_codex_provider_unarchive_pending", None)
-            await STORE.save(durable=True)
+            try:
+                await STORE.save(durable=True)
+            except BaseException:
+                session["_codex_provider_unarchive_pending"] = previous
+                raise
 
-    for thread_id in recovery:
-        await restore(thread_id)
-    if not parent_id or (parent_id not in threads and parent_id not in recovery):
+    async def restore_all(thread_ids):
+        # Each acknowledged restore retires its own durable marker. One
+        # unavailable descendant must not strand later entries in the journal.
+        error = None
+        for thread_id in thread_ids:
+            try:
+                await restore(thread_id)
+            except Exception as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
+
+    await restore_all(recovery)
+    if not session.get("_codex_provider_unarchive_pending"):
+        getattr(manager, "_agentsdock_failed_archive_recoveries", {}).pop(session_id, None)
+    # Markers prove an earlier archive, not current native writer ownership.
+    if parent_recovery_only or not parent_id or parent_id not in threads:
         return
     descendants = await manager.list_descendant_threads(parent_id)
     restore_ids = list(dict.fromkeys([parent_id, *(
@@ -86193,16 +86254,7 @@ async def release_codex_provider_writers(manager: CodexAppServerManager, session
             await manager.request("thread/archive", {"threadId": parent_id})
         finally:
             # A lost archive response may still have moved every rollout.
-            # Restore all known affected threads even if one restore fails;
-            # each acknowledged restore removes only its own durable marker.
-            failures = []
-            for thread_id in restore_ids:
-                try:
-                    await restore(thread_id)
-                except Exception as exc:
-                    failures.append(exc)
-            if failures:
-                raise failures[0]
+            await restore_all(restore_ids)
     task = asyncio.create_task(detach())
     try:
         await asyncio.shield(task)
@@ -86316,25 +86368,34 @@ async def apply_codex_provider_when_idle(session_id: str, *, ignore_task=None) -
     session = STORE.sessions.get(session_id)
     if not session:
         return False
-    if session.get("_codex_provider_unarchive_pending") and not isinstance(session.get("_codex_provider_pending"), dict):
+    reconciled = False
+    if isinstance(session.get("_codex_provider_pending"), dict):
         async with STORE._lock:
-            session["_codex_provider_pending"] = codex_provider.runtime_selection(session)
-            await STORE.save(durable=True)
+            previous = dict(session)
+            if codex_provider.reconcile_unchanged_connection(session):
+                try:
+                    await STORE.save(durable=True)
+                except BaseException:
+                    session.clear()
+                    session.update(previous)
+                    raise
+                reconciled = True
     if not isinstance(session.get("_codex_provider_pending"), dict):
         if session.get("codex_provider") != "custom":
-            return False
+            return reconciled
         latest = CODEX_PROVIDER_STORE.registration()
         if latest and latest.get("credential_id") == session.get("codex_provider_revision"):
-            return False
+            return reconciled
         if latest is None and session.get("_codex_provider_removed"):
-            return False
+            return reconciled
         requested = codex_provider.runtime_selection(session)
         requested.update(codex_provider_revision=latest["credential_id"] if latest else None,
             codex_provider_binding=codex_provider.binding(latest) if latest else None,
             _codex_provider_removed=latest is None)
         async with STORE._lock:
-            session["_codex_provider_pending"] = requested
-            await STORE.save(durable=True)
+            if not isinstance(session.get("_codex_provider_pending"), dict):
+                session["_codex_provider_pending"] = requested
+                await STORE.save(durable=True)
     tasks = set(SESSION_TURN_TASKS.get(session_id) or ())
     tasks.update(task for (sid, _), task in CODEX_NATIVE_ACTION_TASKS.items() if sid == session_id)
     reason = (
@@ -86375,10 +86436,7 @@ async def apply_codex_provider_when_idle(session_id: str, *, ignore_task=None) -
         try:
             if thread_id:
                 await asyncio.to_thread(CODEX_PROVIDER_STORE.record_thread, thread_id, selected)
-            session.update(pending)
-            session.pop("_codex_provider_pending", None)
-            session.pop("_codex_provider_pending_reason", None)
-            session.pop("_codex_provider_context", None)
+            codex_provider.apply_selection(session, desired)
             session["_codex_provider_switched"] = True
             session.pop("_codex_subagent_limit_applied", None)
             session["updated_at"] = now_iso()
@@ -91588,6 +91646,12 @@ async def reload_session_provider(session_id: str) -> dict[str, Any]:
                                 ),
                             )
                         await release_codex_provider_writers(manager, session_id, [provider_id])
+                if session.get("_codex_provider_unarchive_pending") and not was_loaded:
+                    recovery_manager = manager or await codex_app_server_manager(session)
+                    if codex_manager_session_busy(recovery_manager, session_id, ignore_task=asyncio.current_task(),
+                                                  ignore_maintenance=True):
+                        raise HTTPException(409, "Wait for active Codex work to finish before restoring archived threads.")
+                    await release_codex_provider_writers(recovery_manager, session_id, [])
                 if codex_provider.session_choice(session.get("codex_provider")) != "custom":
                     await refresh_codex_app_server_login(request_handoff=True)
                 runtime = await codex_runtime_snapshot(session_id)

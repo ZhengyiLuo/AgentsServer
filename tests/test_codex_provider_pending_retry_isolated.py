@@ -25,7 +25,7 @@ NAMES = {
     "schedule_codex_subagent_limit_application", "apply_pending_codex_subagent_limit",
     "codex_manager_has_callers", "codex_manager_has_callbacks", "codex_manager_session_busy",
     "release_idle_codex_manager_session", "release_codex_provider_writers",
-    "watch_codex_provider_handoff_blockers",
+    "watch_codex_provider_handoff_blockers", "codex_provider_archives_to_retry", "prepare_codex_login_turn",
     "schedule_codex_manager_drain", "join_task_despite_caller_cancellation",
 }
 
@@ -124,6 +124,51 @@ class PendingProviderCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.peer_turn._completed)
         self.manager.close.assert_not_awaited()
         self.assertEqual([(call.args[0], call.args[1]["threadId"]) for call in self.manager.request.await_args_list if call.args[0] in {"thread/archive", "thread/unarchive"}], [("thread/archive", "target-thread"), ("thread/unarchive", "target-thread")])
+
+    def legacy_default_archive_recovery(self, markers):
+        for key in ("codex_provider", "codex_provider_revision", "codex_provider_binding"):
+            self.chat.pop(key, None)
+        self.chat["_codex_provider_pending"] = self.ns["codex_provider"].runtime_selection(self.chat)
+        self.chat["_codex_provider_pending"]["codex_provider"] = "default"
+        self.chat["_codex_provider_pending_reason"] = "writer_release_failed"
+        self.chat["_codex_provider_unarchive_pending"] = markers
+        self.manager._agentsdock_provider_revision = None
+        self.ns["CODEX_PROVIDER_STORE"].record_thread("target-thread", None)
+        self.ns["refresh_codex_app_server_login"] = AsyncMock()
+        self.ns["codex_app_server_manager"] = AsyncMock(return_value=self.manager)
+
+    async def test_legacy_default_sends_keep_owner_despite_failed_descendant_restoration(self):
+        self.legacy_default_archive_recovery(["unrestored-child"])
+        self.manager.request.side_effect = RuntimeError("unavailable child rollout")
+        self.assertFalse(self.ns["public_session"](self.chat)["codex_provider_control"]["pending"])
+        # An active goal retains its process, including its applied thread settings.
+        self.chat["codex_goal"]["status"] = "active"
+        self.chat["_codex_subagent_limit_applied"] = {"limit": 2}
+        for _ in range(2):
+            await self.ns["prepare_codex_login_turn"](dict(self.chat))
+        self.assertNotIn("_codex_provider_pending", self.chat)
+        self.assertNotIn("_codex_provider_pending_reason", self.chat)
+        self.assertNotIn("_codex_provider_switched", self.chat)
+        self.assertEqual(self.chat["_codex_subagent_limit_applied"], {"limit": 2})
+        self.assertEqual(self.chat["_codex_provider_unarchive_pending"], ["unrestored-child"])
+        self.manager.request.assert_not_awaited()
+        self.assertIs(self.ns["CODEX_SESSION_APP_SERVER_MANAGERS"][self.sid], self.manager)
+
+        self.chat["codex_goal"]["status"] = "paused"
+        for _ in range(2):
+            self.ns["schedule_codex_subagent_limit_application"](self.sid)
+            await self.settle()
+            await self.ns["prepare_codex_login_turn"](dict(self.chat))
+        self.manager.request.assert_awaited_once_with("thread/unarchive", {"threadId": "unrestored-child"})
+        self.assertEqual(self.chat["_codex_provider_unarchive_pending"], ["unrestored-child"])
+        self.assertEqual(self.peer, self.peer_before)
+
+    async def test_restores_parent_before_admission_without_touching_remaining_child(self):
+        self.legacy_default_archive_recovery(["unrestored-child", "target-thread"])
+        await self.ns["prepare_codex_login_turn"](dict(self.chat))
+        self.manager.request.assert_awaited_once_with("thread/unarchive", {"threadId": "target-thread"})
+        self.assertEqual(self.chat["_codex_provider_unarchive_pending"], ["unrestored-child"])
+        self.assertNotIn("_codex_provider_switched", self.chat)
 
     async def test_settled_rpc_registry_entry_does_not_swallow_completion_wakeup(self):
         future = asyncio.get_running_loop().create_future()

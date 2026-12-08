@@ -22,6 +22,7 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             apply_codex_subagent_limit_when_idle=AsyncMock(),ensure_session_not_deleting=Mock(),
             managed_server_update_admission_blocker=lambda:None,session_registry_has_live_tasks=lambda *args:False,
             clear_stale_provider_interactions=AsyncMock(return_value=0),codex_runtime_snapshot=AsyncMock(return_value={}),
+            codex_manager_session_busy=Mock(return_value=False),
             CLAUDE_TRANSPORT='sdk',CLAUDE_TRANSPORT_PRINT='print')
         exec(CODE,self.ns)
         self.selection={'base_url':'https://first.example.invalid/v1','api_key':'fake-initial','model':'custom-model'}
@@ -59,6 +60,23 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.control(self.chat)['pending'])
         packet=self.ns['broadcast_provider_runtime_changed'].await_args.args[1]
         self.assertEqual(packet['runtime'],'codex_provider');self.assertNotIn('new-key',str(packet))
+    async def test_legacy_same_route_pending_still_checks_latest_credentials_in_same_admission(self):
+        self.chat['_codex_provider_pending'] = self.ns['codex_provider'].runtime_selection(self.chat)
+        self.store.save({**self.selection, 'api_key': 'rotated'})
+        self.assertTrue(await self.ns['apply_codex_provider_when_idle'](self.sid))
+        self.assertEqual(self.actual()['api_key'], 'rotated')
+        self.release.assert_awaited_once()
+
+    async def test_same_revision_with_conflicting_endpoint_binding_stays_pending(self):
+        requested = self.ns['codex_provider'].runtime_selection(self.chat)
+        requested['codex_provider_binding'] = 'different-endpoint-binding'
+        self.chat['_codex_provider_pending'] = requested
+        self.ns['BUSY_SESSIONS'].add(self.sid)
+        self.assertFalse(await self.ns['apply_codex_provider_when_idle'](self.sid))
+        self.assertTrue(self.store.control(self.chat)['pending'])
+        self.assertNotEqual(self.chat.get('codex_provider_binding'), requested['codex_provider_binding'])
+        self.release.assert_not_awaited()
+
     async def test_busy_two_saves_apply_latest_after_original_task_finishes(self):
         gate=asyncio.Event();task=asyncio.create_task(gate.wait())
         self.ns['SESSION_TURN_TASKS'][self.sid]={task};self.ns['BUSY_SESSIONS'].add(self.sid)
@@ -90,7 +108,7 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['reloaded'])
         self.assertNotIn('_codex_provider_unarchive_pending',self.chat)
         self.assertEqual([x.args[0] for x in self.manager.request.await_args_list],
-            ['thread/unarchive','thread/archive','thread/unarchive'])
+            ['thread/unarchive'])
 
     async def test_restart_applies_persisted_pending_without_loaded_owner(self):
         self.ns['BUSY_SESSIONS'].add(self.sid);await self.save();await self.settle();self.ns['BUSY_SESSIONS'].clear();self.loaded=False
@@ -171,10 +189,10 @@ class NativeWriterReleaseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):await self.ns['release_codex_provider_writers'](self.manager,'chat',['parent'])
         self.assertEqual(self.manager.request.await_args.args[0],'thread/unarchive')
         self.assertNotIn('_codex_provider_unarchive_pending',self.session)
-    async def test_restart_recovers_unarchive_before_releasing_writer(self):
+    async def test_restart_with_only_restore_marker_does_not_rearchive_parent(self):
         self.session['_codex_provider_unarchive_pending']=['parent']
         await self.ns['release_codex_provider_writers'](self.manager,'chat',[])
-        self.assertEqual([x.args[0] for x in self.manager.request.await_args_list],['thread/unarchive','thread/archive','thread/unarchive'])
+        self.assertEqual([x.args[0] for x in self.manager.request.await_args_list],['thread/unarchive'])
         self.assertNotIn('_codex_provider_unarchive_pending',self.session)
 
     def child_recovery(self, *, status='interrupted', descendant=True, archived=False, missing=False):

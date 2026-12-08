@@ -240,7 +240,39 @@ def requested_session(session: dict) -> dict:
 
 
 def runtime_selection(session: dict) -> dict:
-    return {key: session.get(key) for key in RUNTIME_FIELDS}
+    selected = {key: session.get(key) for key in RUNTIME_FIELDS}
+    selected["codex_provider"] = session_choice(selected["codex_provider"])
+    if selected["codex_provider"] == "default":
+        selected.update(codex_provider_revision=None, codex_provider_binding=None, _codex_provider_removed=None)
+    return selected
+
+
+def connection_identity(session: dict) -> tuple:
+    """The process owning a custom route is scoped to its credential revision."""
+    provider = session_choice(session.get("codex_provider"))
+    if provider == "default":
+        return (provider,)
+    return (provider, session.get("codex_provider_revision"), session.get("codex_provider_binding"),
+            bool(session.get("_codex_provider_removed")))
+
+
+def apply_selection(session: dict, desired: dict) -> None:
+    session.update(runtime_selection(desired))
+    session.pop("_codex_provider_pending", None)
+    session.pop("_codex_provider_pending_reason", None)
+    session.pop("_codex_provider_context", None)
+
+
+def reconcile_unchanged_connection(session: dict) -> bool:
+    if not isinstance(session.get("_codex_provider_pending"), dict):
+        return False
+    requested = requested_session(session)
+    if connection_identity(requested) != connection_identity(session):
+        return False
+    # Model and effort configure the next turn on the existing native owner.
+    # A separate archive journal may still hold interrupted restoration work.
+    apply_selection(session, requested)
+    return True
 
 
 class ProviderStore:
@@ -397,7 +429,7 @@ class ProviderStore:
 
     def control(self, session: dict, *, available=True, summary=False) -> dict:
         requested = requested_session(session)
-        pending = isinstance(session.get("_codex_provider_pending"), dict)
+        pending = isinstance(session.get("_codex_provider_pending"), dict) and connection_identity(requested) != connection_identity(session)
         requested_provider = session_choice(requested.get("codex_provider"))
         def endpoint(value):
             if session_choice(value.get("codex_provider")) != "custom" or value.get("_codex_provider_removed"):

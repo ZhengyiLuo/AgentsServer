@@ -56524,7 +56524,7 @@ async def prepare_codex_login_turn(session: dict[str, Any]) -> None:
     session_id = str(session.get("id") or "")
     if await apply_codex_provider_when_idle(session_id, ignore_task=asyncio.current_task()):
         current = STORE.sessions.get(session_id)
-        if current is not None:
+        if current is not None and session is not current:
             session.update(codex_provider.runtime_selection(current))
             session.pop("_codex_provider_pending", None)
     current = STORE.sessions.get(session_id) or session

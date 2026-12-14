@@ -91,7 +91,9 @@ coalesce for one second. Twenty-second heartbeats recheck access but do not read
 the transcript; there is no event-log polling. Deletion, expiry, and revocation
 deny subsequent access; an idle stream closes on its next access check.
 Temporary snapshot or ledger failures end that stream without revoking the
-share. The browser's existing EventSource reconnect obtains the current state.
+share. While EventSource is reconnecting, the browser handles the retry. If a
+failed handshake closes EventSource, the page retries the read connection with
+backoff and enables sending after an authenticated state event arrives.
 
 Redemption requires the exact share-bound origin and access token. Subsequent
 POST requests require that origin, browser cookie and CSRF header. Revocation
@@ -147,8 +149,9 @@ Prompt text is limited to 64 KiB. Uploads use the native server's configured
 normal atomic upload pipeline. There is no separate shared-chat attachment-count,
 per-file-size, or lifetime upload quota. Native history retains its normal paging;
 shared state and history responses do not impose an additional transcript-size cap.
-Admission bounds are eight ledger workers/submissions and 32 SSE connections.
-These are resource protections, not automatic processing or background jobs.
+Ledger work and submissions each have eight concurrent slots. Live viewers
+wait for a ledger worker to check their access, including after a chat update
+wakes several viewers together.
 Video playback uses `GET`/`HEAD /interactive-chat/{id}/media/{handle}` with the
 same origin-bound, redeemed share cookie. The signed handle is bound to the
 exact chat, registered media identity and file revision, not a filesystem path.
@@ -168,9 +171,9 @@ descriptors. Media and download egress recheck revocation before headers and
 while consuming the response, without a background timer. Native file editors,
 reveal actions and unrelated file APIs remain unavailable in the web UI.
 
-An SSE admission slot belongs to the whole response lifecycle and is released
-on completion or disconnect, including a disconnect while sending headers before
-the stream body begins. Constructing a response alone reserves no slot.
+A disconnected browser releases its live subscription even while the chat is
+idle or the response is sending headers. Open viewers retain their chat reader.
+Once a viewer leaves, the server keeps only a bounded cache of idle readers.
 
 Validation uses synthetic isolated stores/routes, including AST-loaded native
 adapters without importing or starting the server process. The compiled native

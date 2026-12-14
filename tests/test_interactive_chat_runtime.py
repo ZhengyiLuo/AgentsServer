@@ -131,9 +131,9 @@ class InteractiveChatRuntimeTests(unittest.IsolatedAsyncioTestCase):
         waiting = asyncio.create_task(state.wait("chat", original["revision"], 1))
         await asyncio.sleep(0)
         try:
-            with self.assertRaises(PublicTranscriptError):
-                await state.load("other")
-            self.assertEqual(factory.call_count, 1)
+            await state.load("other")
+            self.assertEqual(factory.call_count, 2)
+            self.assertEqual(state.entries["chat"].revision, original["revision"])
         finally:
             waiting.cancel()
             with self.assertRaises(asyncio.CancelledError): await waiting

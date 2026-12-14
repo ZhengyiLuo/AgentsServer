@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import hmac
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ import weakref
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 from interactive_chat_shares import (
     InteractiveChatShareStore, Unavailable, ValidationError, Conflict, SHARE_ID,
@@ -51,9 +53,29 @@ HEADERS = {
 }
 
 
+class SharedChatStreamResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        # The execution worker keeps accepted requests alive and discards output
+        # after ingress leaves. A blocked event subscription must listen for
+        # http.disconnect even on ASGI versions that support send-side errors.
+        streaming = asyncio.create_task(self.stream_response(send))
+        disconnect = asyncio.create_task(self.listen_for_disconnect(receive))
+        try:
+            done, _ = await asyncio.wait((streaming, disconnect), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except OSError as exc:
+            raise ClientDisconnect() from exc
+        finally:
+            streaming.cancel()
+            disconnect.cancel()
+            await asyncio.gather(streaming, disconnect, return_exceptions=True)
+            await self.body_iterator.aclose()
+
+
 def create_interactive_chat_share_router(*, storage_root, authorize, session_exists, public_base_url,
     load_transcript, submit_prompt, save_upload, wait_for_change, chat_control=None, open_video=None,
-    open_file=None, max_upload_bytes=25 * 1024 * 1024 * 1024):
+    open_file=None, watch_session=nullcontext, max_upload_bytes=25 * 1024 * 1024 * 1024):
     """Callbacks are scoped by the durable share ledger, not browser identities.
 
     A durable request ledger prevents repeated callback execution; ambiguous
@@ -65,22 +87,8 @@ def create_interactive_chat_share_router(*, storage_root, authorize, session_exi
     writable_store = False
     store_lock = threading.Lock()
     locks = weakref.WeakValueDictionary()
-    streams = 0
-    active_workers = 0
+    worker_slots = asyncio.Semaphore(8)
     active_submissions = 0
-
-    class SharedChatStreamResponse(StreamingResponse):
-        async def __call__(self, scope, receive, send):
-            nonlocal streams
-            if streams >= 32:
-                raise HTTPException(503, "Too many shared conversation streams")
-            streams += 1
-            try:
-                # Header delivery can disconnect before the body generator
-                # starts, so its finally block cannot own this lease.
-                await super().__call__(scope, receive, send)
-            finally:
-                streams -= 1
 
     def share_lock(share_id):
         lock = locks.get(share_id)
@@ -89,15 +97,13 @@ def create_interactive_chat_share_router(*, storage_root, authorize, session_exi
             locks[share_id] = lock
         return lock
 
-    async def worker(operation):
-        nonlocal active_workers
-        if active_workers >= 8:
+    async def worker(operation, *, wait_for_slot=False):
+        if not wait_for_slot and worker_slots.locked():
             raise HTTPException(503, "Sharing is busy; retry shortly")
-        active_workers += 1
+        await worker_slots.acquire()
         task = asyncio.create_task(asyncio.to_thread(operation))
         def finished(_):
-            nonlocal active_workers
-            active_workers -= 1
+            worker_slots.release()
             if not task.cancelled():
                 task.exception()
         task.add_done_callback(finished)
@@ -121,11 +127,11 @@ def create_interactive_chat_share_router(*, storage_root, authorize, session_exi
         except ValidationError:
             raise HTTPException(400, "Chat link must use an HTTP or HTTPS origin") from None
 
-    async def public_guard(request, share_id, *, write=False, shell=False):
+    async def public_guard(request, share_id, *, write=False, shell=False, wait_for_slot=False):
         if SHARE_ID.fullmatch(share_id) is None:
             raise HTTPException(404, "Shared conversation unavailable")
         try:
-            bound_origin = await worker(lambda: store().share_origin(share_id))
+            bound_origin = await worker(lambda: store().share_origin(share_id), wait_for_slot=wait_for_slot)
         except Unavailable:
             raise HTTPException(404, "Shared conversation unavailable") from None
         expected = origin(bound_origin or public_base_url())
@@ -177,8 +183,8 @@ def create_interactive_chat_share_router(*, storage_root, authorize, session_exi
             raise HTTPException(400, "Expected a JSON object")
         return value
 
-    async def auth(request, share_id, *, write=False):
-        expected = await public_guard(request, share_id, write=write)
+    async def auth(request, share_id, *, write=False, wait_for_slot=False):
+        expected = await public_guard(request, share_id, write=write, wait_for_slot=wait_for_slot)
         if SHARE_ID.fullmatch(share_id) is None:
             raise HTTPException(404, "Shared conversation unavailable")
         # Reject ambiguous same-name cookies rather than choosing browser order.
@@ -188,7 +194,7 @@ def create_interactive_chat_share_router(*, storage_root, authorize, session_exi
             raise HTTPException(404, "Shared conversation unavailable")
         token = cookies[0]
         try:
-            grant = await worker(lambda: store().authenticate(share_id, token))
+            grant = await worker(lambda: store().authenticate(share_id, token), wait_for_slot=wait_for_slot)
         except Unavailable:
             raise HTTPException(404, "Shared conversation unavailable") from None
         if not session_exists(grant["session_id"]):
@@ -528,25 +534,31 @@ def create_interactive_chat_share_router(*, storage_root, authorize, session_exi
 
     @router.get("/interactive-chat/{share_id}/events", include_in_schema=False)
     async def events(share_id: str, request: Request):
-        grant, _ = await auth(request, share_id)
+        async def authorize_viewer():
+            # A chat update wakes all its viewers together. Queue their short
+            # ledger reads so each can check revocation before emitting state.
+            return await auth(request, share_id, wait_for_slot=True)
+
+        grant, _ = await authorize_viewer()
         async def stream():
             try:
-                value = await snapshot(grant)
-                await auth(request, share_id)
-                revision = value["revision"]
-                yield "event: state\ndata: " + json.dumps(value, ensure_ascii=False) + "\n\n"
-                while not await request.is_disconnected():
-                    changed = await wait_for_change(grant["session_id"], revision, 20)
-                    await auth(request, share_id)
-                    if not changed:
-                        yield ": keepalive\n\n"
-                        continue
-                    # Coalesce bursty text notifications; this is not a poll.
-                    await asyncio.sleep(1)
+                with watch_session(grant["session_id"]):
                     value = await snapshot(grant)
-                    await auth(request, share_id)
+                    await authorize_viewer()
                     revision = value["revision"]
                     yield "event: state\ndata: " + json.dumps(value, ensure_ascii=False) + "\n\n"
+                    while True:
+                        changed = await wait_for_change(grant["session_id"], revision, 20)
+                        await authorize_viewer()
+                        if not changed:
+                            yield ": keepalive\n\n"
+                            continue
+                        # Coalesce bursty text notifications; this is not a poll.
+                        await asyncio.sleep(1)
+                        value = await snapshot(grant)
+                        await authorize_viewer()
+                        revision = value["revision"]
+                        yield "event: state\ndata: " + json.dumps(value, ensure_ascii=False) + "\n\n"
             except Unavailable:
                 yield "event: unavailable\ndata: {}\n\n"
             except HTTPException as exc:
@@ -555,6 +567,7 @@ def create_interactive_chat_share_router(*, storage_root, authorize, session_exi
                 # A failed snapshot or busy ledger does not revoke access.
                 # End the response so EventSource's existing reconnect path
                 # can obtain fresh state once the server is available again.
+
         return SharedChatStreamResponse(stream(), media_type="text/event-stream", headers={**HEADERS, "X-Accel-Buffering": "no"})
 
     return router

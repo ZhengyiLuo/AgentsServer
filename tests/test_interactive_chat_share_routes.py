@@ -1,6 +1,5 @@
 """In-process synthetic HTTP/stream checks; no monolith, provider or live data."""
 import asyncio
-import inspect
 import json
 import os
 from pathlib import Path
@@ -533,7 +532,7 @@ class InteractiveShareRouteTests(unittest.TestCase):
         path, _ = self.redeem(share)
         cookie = next(cookie.value for cookie in self.client.cookies.jar if cookie.name == COOKIE)
         request = SimpleNamespace(base_url=self.origin + "/", url=SimpleNamespace(query=""),
-            headers={"cookie": COOKIE + "=" + cookie}, is_disconnected=mock.AsyncMock(return_value=False))
+            headers={"cookie": COOKIE + "=" + cookie})
         endpoint = next(route.endpoint for route in self.router.routes if route.path.endswith("/{share_id}/events"))
         self.wait.side_effect = [False, True]
         async def consume():
@@ -548,26 +547,20 @@ class InteractiveShareRouteTests(unittest.TestCase):
             await iterator.aclose()
         asyncio.run(consume())
 
-    def test_stream_disconnect_before_body_starts_releases_admission(self):
+    def test_stream_disconnect_before_body_starts_skips_snapshot_and_wait(self):
         share = self.create()
         self.redeem(share)
         cookie = next(cookie.value for cookie in self.client.cookies.jar if cookie.name == COOKIE)
         request = SimpleNamespace(base_url=self.origin + "/", url=SimpleNamespace(query=""),
-            headers={"cookie": COOKIE + "=" + cookie}, is_disconnected=mock.AsyncMock(return_value=False))
+            headers={"cookie": COOKIE + "=" + cookie})
         endpoint = next(route.endpoint for route in self.router.routes if route.path.endswith("/{share_id}/events"))
         async def disconnect():
             response = await endpoint(share["id"], request)
-            def leases():
-                return inspect.getclosurevars(type(response).__call__).nonlocals["streams"]
-            self.assertEqual(leases(), 0)  # Merely creating a response owns no slot.
             async def send(message):
                 self.assertEqual(message["type"], "http.response.start")
-                self.assertEqual(leases(), 1)
                 raise OSError("Synthetic connection closed before response headers")
             with self.assertRaises(ClientDisconnect):
-                await response({"type": "http", "asgi": {"spec_version": "2.4"}}, mock.AsyncMock(), send)
-            self.assertEqual(leases(), 0)
-            await response.body_iterator.aclose()
+                await response({"type": "http", "asgi": {"spec_version": "2.4"}}, asyncio.Queue().get, send)
         asyncio.run(disconnect())
         self.load.assert_not_awaited()
         self.wait.assert_not_awaited()
@@ -577,7 +570,7 @@ class InteractiveShareRouteTests(unittest.TestCase):
         self.redeem(share)
         cookie = next(cookie.value for cookie in self.client.cookies.jar if cookie.name == COOKIE)
         request = SimpleNamespace(base_url=self.origin + "/", url=SimpleNamespace(query=""),
-            headers={"cookie": COOKIE + "=" + cookie}, is_disconnected=mock.AsyncMock(return_value=False))
+            headers={"cookie": COOKIE + "=" + cookie})
         endpoint = next(route.endpoint for route in self.router.routes if route.path.endswith("/{share_id}/events"))
         idle = {"revision": "revision-idle", "session": {"id": "chat-one"}, "events": [], "active": False}
         running = {**idle, "revision": "revision-running", "active": True}
@@ -609,7 +602,7 @@ class InteractiveShareRouteTests(unittest.TestCase):
         self.redeem(share)
         cookie = next(cookie.value for cookie in self.client.cookies.jar if cookie.name == COOKIE)
         request = SimpleNamespace(base_url=self.origin + "/", url=SimpleNamespace(query=""),
-            headers={"cookie": COOKIE + "=" + cookie}, is_disconnected=mock.AsyncMock(return_value=False))
+            headers={"cookie": COOKIE + "=" + cookie})
         endpoint = next(route.endpoint for route in self.router.routes if route.path.endswith("/{share_id}/events"))
         async def exercise():
             response = await endpoint(share["id"], request)

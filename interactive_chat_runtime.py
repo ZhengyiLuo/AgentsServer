@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import secrets
+from weakref import WeakValueDictionary
 
 from public_chat_transcript import PublicTranscriptError
 
@@ -37,7 +39,31 @@ class InteractiveChatLiveState:
         self.public_state = public_state
         self.native_snapshot = native_snapshot
         self.max_cached = max_cached
-        self.entries = OrderedDict()
+        self.entries = WeakValueDictionary()
+        self._recent = OrderedDict()
+
+    def _entry(self, session_id):
+        entry = self.entries.get(session_id)
+        if entry is None:
+            entry = _OpenChat(None if self.native_snapshot is not None else self.reader_factory(session_id))
+            self.entries[session_id] = entry
+        self._recent[session_id] = entry
+        self._recent.move_to_end(session_id)
+        if len(self._recent) > self.max_cached:
+            self._recent.popitem(last=False)
+        return entry
+
+    @contextmanager
+    def watch(self, session_id):
+        # Pin the reader across snapshot, send, and wait. The LRU can discard
+        # its own reference without evicting a chat that someone is watching.
+        entry = self._entry(session_id)
+        yield entry
+
+    def _forget(self, session_id, entry):
+        if self.entries.get(session_id) is entry:
+            self._recent.pop(session_id, None)
+            self.entries.pop(session_id, None)
 
     def notify(self, session_id, event):
         entry = self.entries.get(session_id)
@@ -69,17 +95,7 @@ class InteractiveChatLiveState:
     async def load(self, session_id):
         if not self.session_exists(session_id):
             raise PublicTranscriptError("Chat is unavailable")
-        entry = self.entries.get(session_id)
-        if entry is None:
-            if len(self.entries) >= self.max_cached:
-                candidate = next((key for key, item in self.entries.items()
-                                  if not item.waiters and not item.lock.locked()), None)
-                if candidate is None:
-                    raise PublicTranscriptError("Shared chat viewers are busy; retry shortly")
-                self.entries.pop(candidate)
-            entry = _OpenChat(None if self.native_snapshot is not None else self.reader_factory(session_id))
-            self.entries[session_id] = entry
-        self.entries.move_to_end(session_id)
+        entry = self._entry(session_id)
         async with entry.lock:
             if entry.reset_reader:
                 if self.native_snapshot is None:
@@ -107,10 +123,10 @@ class InteractiveChatLiveState:
                     task.exception()
                 raise
             except Exception:
-                self.entries.pop(session_id, None)
+                self._forget(session_id, entry)
                 raise
             if not self.session_exists(session_id):
-                self.entries.pop(session_id, None)
+                self._forget(session_id, entry)
                 raise PublicTranscriptError("Chat is unavailable")
             if self.native_snapshot is not None:
                 return {**snapshot, "revision": revision}

@@ -87269,6 +87269,7 @@ app.include_router(create_interactive_chat_share_router(
     submit_prompt=submit_interactive_chat_prompt,
     save_upload=save_interactive_chat_upload,
     wait_for_change=INTERACTIVE_CHAT_LIVE.wait,
+    watch_session=INTERACTIVE_CHAT_LIVE.watch,
     chat_control=control_interactive_chat,
     open_video=open_shared_chat_video_for_share,
     open_file=open_shared_chat_file_for_share,

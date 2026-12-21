@@ -7231,6 +7231,142 @@ class ClaudeSDKRunnerTests(unittest.IsolatedAsyncioTestCase):
         manager.steer_run = AsyncMock(side_effect=deliver)
         return handle, queue, request, manager
 
+    async def test_ordinary_claude_enters_submit_fifo_and_commit_only_consumed_receipts(self):
+        sid = "chat-claude"
+        handle, _, _, manager = self.followup_fixture()
+        active = agent_server.ACTIVE[sid]
+        active["claude_followup_manager"] = manager
+        pending = {}
+        native_ids = []
+        removed = asyncio.Event()
+        def events():
+            return [{"type": kind, **event} for call in self.append_durable_event_batch.await_args_list
+                    for kind, event in call.args[1]]
+
+        async def native_input(chat_id, prompt, *, on_native_queued, on_before_send, send_now, **kw):
+            self.assertFalse(send_now)
+            await on_before_send("owner")
+            native_id = "native-" + prompt
+            pending[native_id] = asyncio.get_running_loop().create_future()
+            native_ids.append(native_id)
+            await on_native_queued(native_id)
+            return await pending[native_id]
+
+        async def cancel(chat_id, *, message_id, run_id, ownership_token):
+            self.assertEqual((chat_id, run_id, ownership_token), (sid, "run-claude", "owner"))
+            rejected = RuntimeError("cancelled")
+            rejected.native_input_cancelled = True
+            pending[message_id].set_exception(rejected)
+            removed.set()
+            return True
+
+        manager.steer_run.side_effect = native_input
+        manager.cancel_queued_input = AsyncMock(side_effect=cancel)
+        manager.send_queued_input_now = AsyncMock(return_value=True)
+        queued = [
+            {"queued_id": "q-" + prompt, "backend": "claude", "prompt": prompt,
+             "file_ids": [], "_durable": True, "_claude_followup_run": "run-claude"}
+            for prompt in ("one", "two", "three")
+        ]
+        agent_server.QUEUED_TURNS[sid] = deque(queued)
+        agent_server.schedule_claude_user_inputs(sid)
+        async with asyncio.timeout(2):
+            while len(native_ids) < 3:
+                await asyncio.sleep(0)
+        self.assertEqual(native_ids, ["native-one", "native-two", "native-three"])
+        self.assertEqual([i["queued_id"] for i in await agent_server.queued_turns_snapshot(sid)
+                          if i.get("claude_followup_pending")], ["q-one", "q-two", "q-three"])
+        self.assertFalse(any(e["type"] == "turn_steered" for e in events()))
+        requests = list(active["claude_user_inputs"].values())
+        self.assertTrue((await agent_server.run_queued_turn_now(sid, "q-two"))["ok"])
+        manager.send_queued_input_now.assert_awaited_once_with(sid, message_id="native-two",
+                                                               run_id="run-claude", ownership_token="owner")
+        self.assertTrue((await agent_server.unqueue_turn(sid, "q-three"))["unqueued"])
+        self.assertTrue(removed.is_set())
+        pending["native-one"].set_result("native-one")
+        pending["native-two"].set_result("native-two")
+        await asyncio.gather(*(r["task"] for r in requests))
+        self.assertEqual([(e.get("prompt"), e.get("run_id"), e.get("provider_message_id")) for e in events()
+                          if e["type"] == "turn_steered"],
+                         [("one", "run-claude", "native-one"), ("two", "run-claude", "native-two")])
+        self.append_durable_event.assert_awaited_with(sid, "turn_unqueued", {"queued_id": "q-three", "reason": "native_input_cancelled"})
+        self.assertEqual(await agent_server.queued_turns_snapshot(sid), [])
+        self.assertEqual(handle.interrupt_calls, 0)
+
+    async def test_ordinary_claude_followup_keeps_special_actions_and_owned_workflows_queued(self):
+        sid = "chat-claude"
+        _, _, _, manager = self.followup_fixture()
+        owner = agent_server.ACTIVE[sid]
+        owner["claude_followup_manager"] = manager
+        row = {"queued_id": "q", "prompt": "ordinary", "_durable": True, "_claude_followup_run": owner["run_id"]}
+        self.assertTrue(agent_server.plain_claude_followup(sid, row))
+        for patch in ({"prompt": "/goal run"}, {"prompt": " !pwd"}, {"purpose": "scheduled_job"},
+                      {"chat_references": [{"grant_intent": True}]}, {"team_references": [{"tag": "team"}]},
+                      {"skill_selection": {"id": "skill"}}, {"display_prompt": "other input"},
+                      {"shared_chat_id": "interactive-guest"}):
+            with self.subTest(patch=patch):
+                item = {**row, **patch}
+                agent_server.QUEUED_TURNS[sid] = deque([item])
+                agent_server.schedule_claude_user_inputs(sid)
+                self.assertIsNone(owner.get("claude_input_writer"))
+        agent_server.CURRENT_TURNS[sid]["purpose"] = "cross_chat_handoff_delivery"
+        self.assertFalse(agent_server.plain_claude_followup(sid, row))
+        manager.steer_run.assert_not_called()
+
+    async def test_ordinary_admission_does_not_follow_a_replacement_run(self):
+        sid = "chat-claude"
+        _, _, fixture, manager = self.followup_fixture()
+        active = agent_server.ACTIVE[sid]
+        active["claude_followup_manager"] = manager
+        selected = fixture["selected"]
+        async def admission(chat_id, req):
+            agent_server.CURRENT_TURNS[sid]["run_id"] = "replacement"
+            active["run_id"] = "replacement"
+            agent_server.QUEUED_TURNS[sid] = deque([selected])
+            return {"queued": True, "queued_id": selected["queued_id"]}
+        req = agent_server.TurnRequest(prompt=selected["prompt"], delivery_mode="followup")
+        with patch.object(agent_server, "start_turn", side_effect=admission):
+            result = await agent_server.post_turn_without_receipt(sid, req)
+        self.assertTrue(result["queued"])
+        self.assertEqual(selected["_claude_followup_run"], "run-claude")
+        self.assertIsNone(active.get("claude_input_writer"))
+        manager.steer_run.assert_not_called()
+
+    async def test_ordinary_missing_file_is_never_claimed_as_sent(self):
+        sid = "chat-claude"
+        _, _, fixture, manager = self.followup_fixture()
+        active = agent_server.ACTIVE[sid]
+        active["claude_followup_manager"] = manager
+        selected = fixture["selected"]
+        selected.update(_claude_followup_run=active["run_id"], file_ids=["file_missing"])
+        agent_server.QUEUED_TURNS[sid] = deque([selected])
+        agent_server.schedule_claude_user_inputs(sid)
+        await active["claude_input_writer"]
+        self.assertIs(agent_server.QUEUED_TURNS[sid][0], selected)
+        self.assertFalse(selected.get("_native_delivery_fenced"))
+        manager.steer_run.assert_not_called()
+
+    async def test_ordinary_followup_unsupported_cli_restores_queue_without_retrying(self):
+        sid = "chat-claude"
+        handle, _, request, manager = self.followup_fixture()
+        active = agent_server.ACTIVE[sid]
+        selected = request["selected"]
+        selected["_claude_followup_run"] = active["run_id"]
+        active["claude_followup_manager"] = manager
+        unavailable = RuntimeError("prior CLI")
+        unavailable.delivery_uncertain = False
+        manager.steer_run.side_effect = unavailable
+        agent_server.QUEUED_TURNS[sid] = deque([selected])
+        agent_server.schedule_claude_user_inputs(sid)
+        await active["claude_input_writer"]
+        self.assertIs(agent_server.QUEUED_TURNS[sid][0], selected)
+        self.assertFalse(selected.get("_native_delivery_fenced"))
+        self.assertNotIn("_claude_followup_run", selected)
+        self.assertIsNone(active.get("claude_input_writer"))
+        self.assertFalse(any(kind == "turn_steered" for call in self.append_durable_event_batch.await_args_list
+                             for kind, _ in call.args[1]))
+        self.assertEqual(handle.interrupt_calls, 0)
+
     async def test_followup_retains_owner_authority_and_emits_one_accepted_user_message(self):
         handle, queue, request, manager = self.followup_fixture()
         current = agent_server.CURRENT_TURNS["chat-claude"]

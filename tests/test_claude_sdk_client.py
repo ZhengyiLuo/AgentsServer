@@ -19,6 +19,7 @@ from claude_sdk_client import (
     ClaudeSDKLoopError,
     ClaudeSDKMCPServerNotFound,
     ClaudeSDKNativeWakeDeferred,
+    ClaudeSDKInputWithdrawn,
     ClaudeSDKQueryError,
     ClaudeSDKRunActive,
     ClaudeSDKSupervisorError,
@@ -565,6 +566,146 @@ class ClaudeSDKSupervisorTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         await supervisor.get_context_usage()
         return handle, self.factory.clients[-1], supervisor
+
+    async def _submit_boundary(self, handle, supervisor, prompt):
+        admitted = asyncio.get_running_loop().create_future()
+
+        async def queued(uuid):
+            if not admitted.done():
+                admitted.set_result(uuid)
+
+        drained = asyncio.create_task(self.manager.steer_run(
+            "force-chat", prompt, run_id=handle.run_id, ownership_token=supervisor.ownership_token,
+            send_now=False, on_native_queued=queued,
+        ))
+        return drained, await asyncio.wait_for(admitted, 1)
+
+    async def test_boundary_inputs_drain_fifo_in_same_native_response(self) -> None:
+        handle, client, supervisor = await self._start_force_send_fixture()
+        # Normal Enter uses priority-next even without native Force Send support.
+        await client.emit({"type": "system", "subtype": "init", "capabilities": ["msg_lifecycle_v1"]})
+        client.auto_ack = False
+        first, first_id = await self._submit_boundary(handle, supervisor, "Amend the plan")
+        second, second_id = await self._submit_boundary(handle, supervisor, "Include tests")
+        self.assertEqual([envelope[0]["priority"] for envelope in client.query_envelopes[1:]], ["next", "next"])
+        self.assertFalse(first.done())
+        self.assertFalse(second.done())
+        # CLI 2.1.345 replays both inputs after the tool result and reports
+        # one successful Result with the original parent query UUID.
+        for message_id in (first_id, first_id, second_id):
+            await client.emit(replay_ack(message_id))
+        self.assertEqual(await asyncio.wait_for(asyncio.gather(first, second), 1), [first_id, second_id])
+        result = {"type": "result", "result": "all done", "user_message_uuid": handle.correlation_id}
+        await client.emit(result)
+        self.assertEqual((await asyncio.wait_for(collect(handle), 1))[-1], result)
+        self.assertFalse(any(call[0] in {"send_now", "interrupt", "disconnect"} for call in client.calls))
+
+    async def test_boundary_input_starts_next_native_turn_if_prior_response_finishes_first(self) -> None:
+        handle, client, supervisor = await self._start_force_send_fixture()
+        client.auto_ack = False
+        pending, message_id = await self._submit_boundary(handle, supervisor, "Follow up")
+        old_result = {"type": "result", "result": "old reply", "user_message_uuid": handle.correlation_id}
+        await client.emit(old_result)
+        await supervisor.get_context_usage()
+        self.assertFalse(pending.done())
+        self.assertFalse(handle.done)
+        await client.emit(replay_ack(message_id))
+        self.assertEqual(await asyncio.wait_for(pending, 1), message_id)
+        await client.emit(old_result)
+        result = {"type": "result", "result": "new reply", "user_message_uuid": message_id}
+        await client.emit(result)
+        messages = await asyncio.wait_for(collect(handle), 1)
+        self.assertNotIn(old_result, messages)
+        self.assertEqual(messages[-1], result)
+
+    async def test_pending_ordinary_input_can_be_sent_now_or_withdrawn_by_exact_id(self) -> None:
+        handle, client, supervisor = await self._start_force_send_fixture()
+        client.auto_ack = False
+        first, first_id = await self._submit_boundary(handle, supervisor, "Remove only this")
+        second, second_id = await self._submit_boundary(handle, supervisor, "Deliver this")
+        own = dict(run_id=handle.run_id, ownership_token=supervisor.ownership_token)
+
+        async def cancel(message_id):
+            client._record("cancel_queued_input", message_id)
+            return {"cancelled": True, "message_uuid": message_id}
+
+        client.cancel_queued_input = cancel
+        self.assertFalse(await self.manager.cancel_queued_input("force-chat", message_id=first_id, **{**own, "run_id": "stale"}))
+        self.assertTrue(await self.manager.cancel_queued_input("force-chat", message_id=first_id, **own))
+        with self.assertRaises(ClaudeSDKInputWithdrawn) as caught:
+            await asyncio.wait_for(first, 1)
+        self.assertTrue(caught.exception.native_input_cancelled)
+        self.assertFalse(await self.manager.send_queued_input_now("force-chat", message_id=first_id, **own))
+        self.assertTrue(await self.manager.send_queued_input_now("force-chat", message_id=second_id, **own))
+        self.assertTrue(await self.manager.send_queued_input_now("force-chat", message_id=second_id, **own))
+        self.assertEqual([c for c in client.calls if c[0] == "send_now"], [("send_now", second_id)])
+        await client.emit(replay_ack(second_id))
+        self.assertEqual(await asyncio.wait_for(second, 1), second_id)
+        self.assertFalse(await self.manager.cancel_queued_input("force-chat", message_id=second_id, **own))
+        self.assertEqual(len(client.query_envelopes), 3)
+
+    async def test_failed_promotion_does_not_rewrite_or_lose_a_queued_input(self) -> None:
+        handle, client, supervisor = await self._start_force_send_fixture()
+        client.auto_ack = False
+        pending, message_id = await self._submit_boundary(handle, supervisor, "Keep this")
+        own = dict(message_id=message_id, run_id=handle.run_id, ownership_token=supervisor.ownership_token)
+
+        async def lost_receipt(uuid):
+            client._record("send_now", uuid)
+            raise OSError("lost response")
+
+        client.send_now = lost_receipt
+        for _ in range(2):
+            with self.assertRaises(ClaudeSDKQueryError):
+                await self.manager.send_queued_input_now("force-chat", **own)
+        self.assertEqual([call for call in client.calls if call[0] == "send_now"], [("send_now", message_id)])
+        self.assertFalse(pending.done())
+        await client.emit(replay_ack(message_id))
+        self.assertEqual(await asyncio.wait_for(pending, 1), message_id)
+        self.assertEqual(len(client.query_envelopes), 2)
+
+    async def test_stop_withdraws_ordinary_inputs_and_reports_uncertain_cancellation(self) -> None:
+        handle, client, supervisor = await self._start_force_send_fixture()
+        client.auto_ack = False
+        first, first_id = await self._submit_boundary(handle, supervisor, "Remove me")
+        second, second_id = await self._submit_boundary(handle, supervisor, "Lost reply")
+
+        async def cancel(message_id):
+            client._record("cancel_queued_input", message_id)
+            if message_id == second_id:
+                raise OSError("lost cancellation receipt")
+            return {"cancelled": True, "message_uuid": message_id}
+
+        client.cancel_queued_input = cancel
+        with self.assertRaisesRegex(ClaudeSDKQueryError, "withdrawal is uncertain"):
+            await handle.interrupt()
+        with self.assertRaises(ClaudeSDKInputWithdrawn):
+            await first
+        with self.assertRaises(ClaudeSDKQueryError) as caught:
+            await second
+        self.assertTrue(caught.exception.delivery_uncertain)
+        self.assertEqual([c for c in client.calls if c[0] in {"cancel_queued_input", "interrupt"}],
+                         [("cancel_queued_input", first_id), ("cancel_queued_input", second_id), ("interrupt",)])
+
+    async def test_enter_during_force_send_does_not_discard_the_new_parent_result(self) -> None:
+        handle, client, supervisor = await self._start_force_send_fixture()
+        client.auto_ack = False
+        force = asyncio.create_task(self.manager.steer_run(
+            "force-chat", "Send immediately", run_id=handle.run_id, ownership_token=supervisor.ownership_token,
+        ))
+        while len(client.query_envelopes) < 2:
+            await asyncio.sleep(0)
+        force_id = client.query_envelopes[-1][0]["uuid"]
+        normal, normal_id = await self._submit_boundary(handle, supervisor, "Amend at the next tool boundary")
+        await client.emit({"type": "result", "terminal_reason": "aborted_streaming",
+                           "user_message_uuid": handle.correlation_id})
+        await client.emit(replay_ack(force_id))
+        self.assertEqual(await asyncio.wait_for(force, 1), force_id)
+        await client.emit(replay_ack(normal_id))
+        self.assertEqual(await asyncio.wait_for(normal, 1), normal_id)
+        result = {"type": "result", "result": "updated answer", "user_message_uuid": force_id}
+        await client.emit(result)
+        self.assertEqual((await asyncio.wait_for(collect(handle), 1))[-1], result)
 
     async def test_force_send_preserves_agent_and_workflow_until_real_completion(self) -> None:
         for task_type in ("local_agent", "local_workflow"):

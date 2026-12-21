@@ -230,6 +230,12 @@ class ClaudeSDKUnavailable(ClaudeSDKSupervisorError):
     safe_to_requeue = True
 
 
+class ClaudeSDKInputWithdrawn(ClaudeSDKSupervisorError):
+    """Claude confirmed removal of the queued input without consuming it."""
+
+    native_input_cancelled = True
+
+
 class ClaudeSDKQueryError(ClaudeSDKSupervisorError):
     """A query failed at a boundary where delivery cannot be disproved."""
 
@@ -1213,11 +1219,23 @@ class _SteerRun:
     correlation_id: str
     cancelled: bool = False
     delivery_attempted: bool = False
-    send_now_requested: bool = False
+    send_now_status: str | None = None
+    send_now: bool = True
+    on_native_queued: SupervisorReadyCallback | None = None
+    native_queued: bool = False
     goal_condition: str | None = None
     goal_generation: str | None = None
     goal_started: bool = False
     predecessor_result: Any | None = None
+
+
+@dataclass
+class _QueuedInputControl:
+    cancel: bool
+    message_id: str
+    run_id: str
+    ownership_token: str
+    response: asyncio.Future[bool]
 
 
 @dataclass(frozen=True)
@@ -1360,6 +1378,9 @@ class ClaudeSDKSupervisor:
         self._ack_timeout_task: asyncio.Task[None] | None = None
         self._active_run: ClaudeSDKRunHandle | None = None
         self._pending_steer: _SteerRun | None = None
+        self._boundary_inputs: dict[str, _SteerRun] = {}
+        self._consumed_boundary_ids: set[str] = set()
+        self._boundary_predecessor_result: Any | None = None
         self._superseded_query_ids: set[str] = set()
         self._current_query_id: str | None = None
         self._supports_send_now = False
@@ -1534,15 +1555,18 @@ class ClaudeSDKSupervisor:
         ownership_token: str,
         query_session_id: str | None = None,
         on_before_send: SupervisorReadyCallback | None = None,
+        send_now: bool = True,
+        on_native_queued: SupervisorReadyCallback | None = None,
         _goal_condition: str | None = None,
         _command_id: str | None = None,
         _goal_generation: str | None = None,
     ) -> str:
         """Send native follow-up input without stopping the owning run/tasks.
 
-        Return after exact replay, or native queue admission for /goal. Cancellation
-        after a write attempt is delivery-uncertain and never retries or stops
-        the live connection. Its ACK still settles the actor's pending lane.
+        Wait for exact replay, or native queue admission for /goal. Normal
+        follow-ups use priority-next without sending any interrupt. Their
+        optional observer sees queue admission before Claude consumes them.
+        A cancelled caller cannot cause the actor to replay its written input.
         """
 
         loop = self._ensure_actor()
@@ -1550,6 +1574,7 @@ class ClaudeSDKSupervisor:
         command = _SteerRun(
             str(prompt), str(run_id), str(ownership_token), query_session_id,
             on_before_send, response, _command_id or str(uuid.uuid4()),
+            send_now=send_now, on_native_queued=on_native_queued,
             goal_condition=_goal_condition,
             goal_generation=_goal_generation,
         )
@@ -1572,9 +1597,16 @@ class ClaudeSDKSupervisor:
                 exc.safe_to_requeue = True
                 raise
             raise ClaudeSDKQueryError(
-                f"Claude {'goal request' if _goal_condition is not None else 'Force Send'} was cancelled after delivery was attempted; "
+                f"Claude {'goal request' if _goal_condition is not None else 'follow-up'} was cancelled after delivery was attempted; "
                 "the message must not be replayed"
             ) from exc
+
+    async def control_queued_input(self, *, cancel: bool, message_id: str, run_id: str, ownership_token: str) -> bool:
+        loop = self._ensure_actor()
+        response: asyncio.Future[bool] = loop.create_future()
+        assert self._commands is not None
+        await self._commands.put(_QueuedInputControl(cancel, message_id, run_id, ownership_token, response))
+        return await asyncio.shield(response)
 
     async def clear_goal(
         self, *, run_id: str, expected_generation: str | None = None,
@@ -2012,6 +2044,7 @@ class ClaudeSDKSupervisor:
         self._supports_send_now = False
         self._supports_command_lifecycle = False
         self._fail_pending_steer("Claude disconnected before confirming Force Send")
+        self._fail_boundary_inputs("Claude closed before confirming follow-up delivery")
         self._fail_pending_goal("Claude disconnected before applying the queued goal")
         pending = self._pending_goal_clear
         self._pending_goal_clear = None
@@ -2044,6 +2077,7 @@ class ClaudeSDKSupervisor:
     def _fail_active(self, error: BaseException) -> None:
         self._clear_native_continuations()
         self._fail_pending_steer("Claude ended before confirming Force Send")
+        self._fail_boundary_inputs("Claude closed before confirming follow-up delivery")
         self._fail_pending_goal("Claude ended before applying the queued goal")
         self._cancel_ack_timeout()
         active = self._active_run
@@ -2055,6 +2089,7 @@ class ClaudeSDKSupervisor:
         self._goal_stop_tasks.clear()
         self._goal_stop_result = None
         self._superseded_query_ids.clear()
+        self._consumed_boundary_ids.clear()
         self._current_query_id = None
         if self._background_reconciliation_hook is not None:
             self._background_reconciliation_hook.retire()
@@ -2068,6 +2103,13 @@ class ClaudeSDKSupervisor:
         self._pending_steer = None
         if pending is not None and not pending.response.done():
             pending.response.set_exception(ClaudeSDKQueryError(message))
+
+    def _fail_boundary_inputs(self, message: str) -> None:
+        for command in self._boundary_inputs.values():
+            if not command.response.done():
+                command.response.set_exception(ClaudeSDKQueryError(message))
+        self._boundary_inputs.clear()
+        self._boundary_predecessor_result = None
 
     def _fail_pending_goal(self, message: str, *, cancelled_by_user: bool = False) -> None:
         pending = self._pending_goal
@@ -2238,6 +2280,7 @@ class ClaudeSDKSupervisor:
         self._clear_native_schedule_wake()
         self._active_run = handle
         self._superseded_query_ids.clear()
+        self._consumed_boundary_ids.clear()
         self._current_query_id = correlation_id
         self._last_used_at = time.monotonic()
         if command.on_supervisor_ready is not None:
@@ -2357,7 +2400,7 @@ class ClaudeSDKSupervisor:
             return
         active = self._active_run
         client = self._client
-        operation = "setting the goal" if command.goal_condition is not None else "Force Send"
+        operation = "setting the goal" if command.goal_condition is not None else "follow-up delivery"
         if (active is None or active.done or active.run_id != command.run_id
                 or self.ownership_token != command.ownership_token
                 or client is None or not self._connected):
@@ -2366,7 +2409,8 @@ class ClaudeSDKSupervisor:
             ))
             return
         if ((not active.acknowledged and command.goal_condition is None)
-                or (self._pending_goal is not None if command.goal_condition is not None else self._pending_steer is not None)
+                or (command.goal_condition is not None and self._pending_goal is not None)
+                or (command.goal_condition is None and command.send_now and self._pending_steer is not None)
                 or self._pending_goal_clear is not None or self._goal_stop_run_id is not None):
             command.response.set_exception(ClaudeSDKRunActive(
                 "Claude is still confirming its previous input"
@@ -2383,7 +2427,7 @@ class ClaudeSDKSupervisor:
                 "The Claude command inventory changed before setting the goal"
             ))
             return
-        if command.goal_condition is None and (not self._supports_send_now or not callable(send_now)):
+        if command.goal_condition is None and command.send_now and (not self._supports_send_now or not callable(send_now)):
             command.response.set_exception(ClaudeSDKConfigurationConflict(
                 "This Claude CLI cannot Force Send while preserving background work; "
                 "update Claude Code or leave the message queued"
@@ -2407,8 +2451,10 @@ class ClaudeSDKSupervisor:
         # an interrupted predecessor Result or a child completion immediately.
         if command.goal_condition is not None:
             self._pending_goal = command
-        else:
+        elif command.send_now:
             self._pending_steer = command
+        else:
+            self._boundary_inputs[command.correlation_id] = command
         command.delivery_attempted = True
         try:
             kwargs = ({"session_id": command.query_session_id}
@@ -2423,7 +2469,7 @@ class ClaudeSDKSupervisor:
             )
         except Exception as exc:
             error = ClaudeSDKQueryError(
-                f"Claude {'goal request' if command.goal_condition is not None else 'Force Send'} delivery is uncertain: {exc}"
+                f"Claude {operation} delivery is uncertain: {exc}"
             )
             if not command.response.done():
                 command.response.set_exception(error)
@@ -2433,10 +2479,53 @@ class ClaudeSDKSupervisor:
             return
         self._last_used_at = time.monotonic()
 
-    async def _send_pending_input_now(self, command: _SteerRun) -> None:
-        if command.send_now_requested:
+    async def _control_boundary_input(self, request: _QueuedInputControl) -> None:
+        command = self._boundary_inputs.get(request.message_id)
+        if (command is None or not command.native_queued or command.run_id != request.run_id
+                or self.ownership_token != request.ownership_token or self.active_run_id != request.run_id):
+            request.response.set_result(False)
             return
-        command.send_now_requested = True
+        if request.cancel:
+            cancel = getattr(self._client, "cancel_queued_input", None)
+            if not callable(cancel):
+                request.response.set_exception(ClaudeSDKConfigurationConflict("Claude Code cannot withdraw this queued input"))
+                return
+            try:
+                receipt = await self._deliver_query_bounded(cancel(request.message_id), run_id=request.run_id)
+            except Exception as exc:
+                request.response.set_exception(ClaudeSDKQueryError(f"Claude did not confirm withdrawal: {exc}"))
+                return
+            withdrawn = (isinstance(receipt, dict) and receipt.get("cancelled") is True
+                         and receipt.get("message_uuid") == request.message_id)
+            if withdrawn:
+                await self._withdraw_boundary_input(command)
+            request.response.set_result(withdrawn)
+            return
+        if not self._supports_send_now or not callable(getattr(self._client, "send_now", None)):
+            request.response.set_exception(ClaudeSDKConfigurationConflict("Claude Code cannot send this queued input now"))
+            return
+        try:
+            promoted = await self._send_pending_input_now(command)
+        except ClaudeSDKQueryError as exc:
+            request.response.set_exception(exc)
+        else:
+            request.response.set_result(promoted)
+
+    async def _withdraw_boundary_input(self, command: _SteerRun, state: str = "cancelled") -> None:
+        self._boundary_inputs.pop(command.correlation_id, None)
+        if not command.response.done():
+            error = ClaudeSDKInputWithdrawn if state == "cancelled" else ClaudeSDKQueryError
+            command.response.set_exception(error(f"Claude {state} the queued input"))
+        if not self._boundary_inputs and self._boundary_predecessor_result is not None:
+            previous, self._boundary_predecessor_result = self._boundary_predecessor_result, None
+            await self._handle_received(_ReceivedMessage(self._generation, previous))
+
+    async def _send_pending_input_now(self, command: _SteerRun) -> bool:
+        if command.send_now_status is not None:
+            if command.send_now_status == "unconfirmed" and not command.send_now:
+                raise ClaudeSDKQueryError("Claude did not confirm the previous Send now request")
+            return command.send_now_status in {"stopped", "delivering"}
+        command.send_now_status = "unconfirmed"
         try:
             # Wait for the exact queued receipt: a control sent while native
             # admission is pending intentionally does nothing. Once queued,
@@ -2450,13 +2539,19 @@ class ClaudeSDKSupervisor:
                 "stopped", "delivering", "nothing_waiting",
             }:
                 raise ClaudeSDKSupervisorError("Claude returned no Send now receipt")
+            command.send_now_status = receipt["send_now"]
+            return command.send_now_status != "nothing_waiting"
         except Exception as exc:
+            error = ClaudeSDKQueryError(f"Claude Force Send delivery is uncertain: {exc}")
+            if not command.send_now:
+                # The original input is still tracked independently. A failed
+                # promotion must not invalidate its future replay receipt.
+                raise error from exc
             if not command.response.done():
-                command.response.set_exception(ClaudeSDKQueryError(
-                    f"Claude Force Send delivery is uncertain: {exc}"
-                ))
+                command.response.set_exception(error)
             # The user frame was already written. Preserve its ACK lane and
             # live tasks; retrying or disconnecting would compound uncertainty.
+            return False
 
     async def _handle_clear_goal(self, command: _ClearGoal) -> None:
         if command.cancelled or command.response.done():
@@ -2562,6 +2657,24 @@ class ClaudeSDKSupervisor:
                 if item["status"] == "running"
             )
         withdrawal_error: Exception | None = None
+        for message_id, submitted in tuple(self._boundary_inputs.items()):
+            try:
+                cancel = getattr(client, "cancel_queued_input", None)
+                if not callable(cancel):
+                    raise ClaudeSDKSupervisorError("Claude Code cannot withdraw its queued follow-up")
+                receipt = await self._deliver_query_bounded(cancel(message_id), run_id=active.run_id)
+                if not isinstance(receipt, dict) or type(receipt.get("cancelled")) is not bool:
+                    raise ClaudeSDKQueryError("Claude did not confirm queued-input withdrawal")
+                if receipt["cancelled"]:
+                    if receipt.get("message_uuid") != message_id:
+                        raise ClaudeSDKQueryError("Claude confirmed withdrawal of a different queued input")
+                    if not submitted.response.done():
+                        submitted.response.set_exception(ClaudeSDKInputWithdrawn("Claude withdrew the follow-up on Stop"))
+                # False means Claude already dequeued it. Stop the active
+                # work normally and never put the possibly read input back.
+            except Exception as exc:
+                withdrawal_error = exc
+        self._fail_boundary_inputs("Claude stopped before confirming follow-up delivery")
         try:
             if stopping_queued_goal and self._pending_steer is not None:
                 # Both inputs may be queued on this owner. Withdrawing only
@@ -2576,6 +2689,7 @@ class ClaudeSDKSupervisor:
         except Exception as exc:
             withdrawal_error = exc
             self._fail_pending_steer("Stop could not confirm withdrawal of the Force Send input")
+            self._fail_boundary_inputs("Stop could not confirm withdrawal of follow-up input")
             self._fail_pending_goal("Stop could not confirm withdrawal of the queued goal")
         try:
             await client.interrupt()
@@ -2611,7 +2725,12 @@ class ClaudeSDKSupervisor:
             await self._disconnect_current_client()
         self._last_used_at = time.monotonic()
         if not command.response.done():
-            command.response.set_result(True)
+            if withdrawal_error is not None:
+                command.response.set_exception(ClaudeSDKQueryError(
+                    f"Claude Stop was sent but queued-input withdrawal is uncertain: {withdrawal_error}"
+                ))
+            else:
+                command.response.set_result(True)
 
     async def _stop_goal_task(self, task_id: str, run_id: str) -> None:
         if self._goal_stop_run_id != run_id or self._client is None:
@@ -2651,6 +2770,7 @@ class ClaudeSDKSupervisor:
         self._goal_stop_result = None
         self._inflight_tasks.clear()
         self._superseded_query_ids.clear()
+        self._consumed_boundary_ids.clear()
         self._current_query_id = None
         active._deliver(terminal)
         active._finish(terminal)
@@ -3343,6 +3463,7 @@ class ClaudeSDKSupervisor:
         self._active_run = handle
         self._current_query_id = None
         self._superseded_query_ids.clear()
+        self._consumed_boundary_ids.clear()
         self._last_used_at = time.monotonic()
         bind_provider_tool_owner(self.options, self.ownership_token, handle.run_id)
         receipt = ClaudeSDKNativeContinuation(
@@ -3456,6 +3577,19 @@ class ClaudeSDKSupervisor:
         steer = self._pending_steer
         goal = self._pending_goal
         if _message_type(command.message) == "command_lifecycle":
+            boundary = self._boundary_inputs.get(_receipt_field(_message_field(command.message, "command_uuid")))
+            if boundary is not None:
+                state = _message_field(command.message, "state")
+                if state == "queued" and not boundary.native_queued:
+                    boundary.native_queued = True
+                    if boundary.on_native_queued:
+                        try:
+                            await boundary.on_native_queued(boundary.correlation_id)
+                        except Exception:
+                            logger.exception("Claude follow-up queue observer failed")
+                elif state in {"cancelled", "discarded", "refused"}:
+                    await self._withdraw_boundary_input(boundary, state)
+                return
             goal_matches = goal is not None and _message_field(command.message, "command_uuid") == goal.correlation_id
             queued = goal if goal_matches else steer
             if (queued is not None
@@ -3478,9 +3612,29 @@ class ClaudeSDKSupervisor:
                     if previous is not None:
                         await self._handle_received(_ReceivedMessage(command.generation, previous))
             return
+        replay_id = _receipt_field(_message_field(command.message, "uuid"))
+        if replay_id in self._boundary_inputs and _is_matching_replay_ack(command.message, replay_id):
+            boundary = self._boundary_inputs.pop(replay_id)
+            self._consumed_boundary_ids.add(replay_id)
+            if self._boundary_predecessor_result is not None:
+                # Claude finished writing before it consumed this input. Its
+                # next model turn now belongs to the newly replayed message.
+                if self._current_query_id is not None:
+                    self._superseded_query_ids.add(self._current_query_id)
+                self._current_query_id = replay_id
+                self._boundary_predecessor_result = None
+            # Otherwise Claude consumed it between tools in the SAME turn.
+            # Its final Result still names the original user_message_uuid.
+            if not boundary.response.done():
+                boundary.response.set_result(replay_id)
+            return
         goal_matches = goal is not None and _is_matching_replay_ack(command.message, goal.correlation_id)
         accepted = goal if goal_matches else steer
         if accepted is not None and _is_matching_replay_ack(command.message, accepted.correlation_id):
+            # This goal/Force Send receipt itself supersedes the prior query.
+            # A later normal input must not supersede this one again on the
+            # strength of an older Result that arrived before either replay.
+            self._boundary_predecessor_result = None
             if self._current_query_id is not None:
                 self._superseded_query_ids.add(self._current_query_id)
             self._current_query_id = accepted.correlation_id
@@ -3497,7 +3651,7 @@ class ClaudeSDKSupervisor:
             return
         message_uuid = str(_message_field(command.message, "uuid") or "")
         if (active.acknowledged and (message_uuid == self._current_query_id
-                or message_uuid in self._superseded_query_ids)
+                or message_uuid in self._superseded_query_ids or message_uuid in self._consumed_boundary_ids)
                 and _is_matching_replay_ack(command.message, message_uuid)):
             # Duplicate receipts are protocol metadata, never user bubbles.
             return
@@ -3557,6 +3711,9 @@ class ClaudeSDKSupervisor:
                     return
                 if result_query_id not in self._superseded_query_ids:
                     goal.predecessor_result = command.message
+            if self._boundary_inputs and result_query_id not in self._superseded_query_ids:
+                self._boundary_predecessor_result = command.message
+                return
             if goal is not None or steer is not None or result_query_id in self._superseded_query_ids:
                 # A Send now input preempts one model response while its
                 # native Agent/workflow tasks remain alive. Before its exact
@@ -3596,6 +3753,7 @@ class ClaudeSDKSupervisor:
             bind_provider_tool_owner(self.options, "", "")
             self._inflight_tasks.clear()
             self._superseded_query_ids.clear()
+            self._consumed_boundary_ids.clear()
             self._current_query_id = None
             if had_inflight_tasks and forced_run_end:
                 # An interrupted/error response can strand provider-side task
@@ -3691,6 +3849,8 @@ class ClaudeSDKSupervisor:
                 )
                 if isinstance(command, _StartRun):
                     await self._handle_start(command)
+                elif isinstance(command, _QueuedInputControl):
+                    await self._control_boundary_input(command)
                 elif isinstance(command, _SteerRun):
                     await self._handle_steer(command)
                 elif isinstance(command, _Interrupt):
@@ -4063,6 +4223,8 @@ class ClaudeSDKSupervisorManager:
         ownership_token: str,
         query_session_id: str | None = None,
         on_before_send: SupervisorReadyCallback | None = None,
+        send_now: bool = True,
+        on_native_queued: SupervisorReadyCallback | None = None,
     ) -> str:
         """Steer only the exact existing live owner, without a new authority."""
 
@@ -4079,7 +4241,28 @@ class ClaudeSDKSupervisorManager:
         return await supervisor.steer_run(
             prompt, run_id=run_id, ownership_token=ownership_token,
             query_session_id=query_session_id, on_before_send=on_before_send,
+            send_now=send_now, on_native_queued=on_native_queued,
         )
+
+    async def send_queued_input_now(self, chat_id: str, *, message_id: str, run_id: str, ownership_token: str) -> bool:
+        return await self._control_queued_input(chat_id, cancel=False, message_id=message_id,
+                                                run_id=run_id, ownership_token=ownership_token)
+
+    async def cancel_queued_input(self, chat_id: str, *, message_id: str, run_id: str, ownership_token: str) -> bool:
+        return await self._control_queued_input(chat_id, cancel=True, message_id=message_id,
+                                                run_id=run_id, ownership_token=ownership_token)
+
+    async def _control_queued_input(
+        self, chat_id: str, *, cancel: bool, message_id: str, run_id: str, ownership_token: str,
+    ) -> bool:
+        self._bind_loop()
+        assert self._lock is not None
+        async with self._lock:
+            supervisor = self._supervisors.get(str(chat_id))
+            if supervisor is None or supervisor.closed:
+                return False
+        return await supervisor.control_queued_input(cancel=cancel, message_id=message_id,
+                                                     run_id=run_id, ownership_token=ownership_token)
 
     async def queue_goal(
         self, chat_id: str, condition: str, *, run_id: str,

@@ -55,7 +55,8 @@ class PendingQueueReorderTests(unittest.IsolatedAsyncioTestCase):
         self.delivery_effect = AsyncMock()
         self.run_now = {"other-chat": {"queued_id": "other-promoted"}}
         self.current = {self.session: {"run_id": "running-provider-turn"}}
-        self.active = {self.session: object()}
+        self.active = {self.session: {"run_id": "running-provider-turn"}}
+        self.schedule_claude_inputs = Mock()
         self.ns.update({
             "STORE": SimpleNamespace(sessions={self.session: {"id": self.session}}),
             "QUEUE_LOCK": asyncio.Lock(), "QUEUED_TURNS": {},
@@ -63,6 +64,7 @@ class PendingQueueReorderTests(unittest.IsolatedAsyncioTestCase):
             "CROSS_CHAT_DELIVERY_PURPOSES": {"cross_chat_handoff_delivery", "secure_peer_handoff_delivery"},
             "wait_for_queue_recovery_admission": self.recovery,
             "managed_server_update_blocker": self.update_blocker,
+            "schedule_claude_user_inputs": self.schedule_claude_inputs,
             "append_durable_event": self.journal,
             "CROSS_CHAT": self.cross_chat,
             "force_send_queued_turn": self.force_send,
@@ -118,6 +120,17 @@ class PendingQueueReorderTests(unittest.IsolatedAsyncioTestCase):
         self.install([self.row("first", "scheduled_job"), self.row("second", "cross_chat_handoff_delivery")])
         await self.move("first", " DOWN ", "second")
         self.assertEqual(self.ids(), ["second", "first"])
+        self.schedule_claude_inputs.assert_called_once_with(self.session)
+
+    async def test_input_already_queued_with_claude_cannot_be_moved(self):
+        self.install([self.row("pending")])
+        self.active[self.session]["claude_user_inputs"] = {"submitted": {"selected": self.row("submitted")}}
+        with self.assertRaises(HTTPException) as raised:
+            await self.move("submitted", "up", "pending")
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(self.ids(), ["pending"])
+        self.journal.assert_not_called()
+        self.schedule_claude_inputs.assert_not_called()
 
     async def test_legacy_requests_keep_delivery_fence_but_can_reorder_normal_messages(self):
         for purpose in ("cross_chat_handoff_delivery", "secure_peer_handoff_delivery", "scheduled_job"):

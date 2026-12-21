@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 import unittest
 from unittest.mock import AsyncMock, Mock
 
@@ -35,7 +35,7 @@ def load_glue():
         or isinstance(node, ast.ClassDef) and node.name == "TurnRequest"
     )]
     assert {node.name for node in selected} == FUNCTIONS | {"TurnRequest"}
-    namespace = dict(re=re, io=io, Any=Any, HTTPException=HTTPException,
+    namespace = dict(re=re, io=io, Any=Any, Literal=Literal, HTTPException=HTTPException,
         UploadFile=UploadFile, Headers=Headers, BaseModel=BaseModel, Field=Field,
         model_validator=model_validator, SkillSelection=Any, ChatReference=Any, TeamReference=Any,
         IncrementalChatTranscript=IncrementalChatTranscript,
@@ -86,7 +86,7 @@ class InteractiveChatGlueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.file_ids, ["file_synthetic"])
         self.assertEqual(req.shared_chat_metadata, {"shared_chat_id": self.share,
             "shared_chat_request_id": self.request_id, "author_label": "Collaborator"})
-        for field in ("backend", "model", "effort", "purpose", "job_id", "skill_selection",
+        for field in ("backend", "model", "effort", "delivery_mode", "purpose", "job_id", "skill_selection",
                       "display_prompt", "source_session_id", "cross_chat_envelope_id"):
             self.assertIsNone(getattr(req, field), field)
         self.assertEqual(req.chat_references, [])

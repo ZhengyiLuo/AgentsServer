@@ -642,7 +642,7 @@ class ChatPairTests(unittest.IsolatedAsyncioTestCase):
             "validate_session_file_ids": lambda sid, files: files,
             "secure_peer_route_snapshots_for_references": lambda *args: [],
             "QUEUE_LOCK": asyncio.Lock(), "QUEUED_TURNS": {}, "RUN_NOW_TURNS": {},
-            "ACTIVE_LOCK": asyncio.Lock(), "BUSY_SESSIONS": {"b"},
+            "ACTIVE_LOCK": asyncio.Lock(), "ACTIVE": {}, "BUSY_SESSIONS": {"b"},
             "managed_server_update_blocker": lambda: None,
             "register_final_result_obligations": AsyncMock(return_value=[]),
             "register_request_reply_exchanges": AsyncMock(return_value=[]),

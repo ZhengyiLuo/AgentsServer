@@ -127,7 +127,7 @@ class GoalFollowupLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         async def append_event(chat, kind, payload):
             self.events.append((kind, deepcopy(payload)))
-            return {"seq": len(self.events)}
+            return {"seq": len(self.events), "type": kind, **payload}
 
         async def append_batch(chat, specs):
             return [await append_event(chat, kind, payload) for kind, payload in specs]
@@ -179,7 +179,7 @@ class GoalFollowupLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "force_send_conflict_detail": Mock(side_effect=lambda *_args, **kwargs: kwargs),
             "queued_claude_runtime_matches_active": Mock(return_value=False),
             "queued_codex_runtime_matches_active": Mock(return_value=True),
-            "build_user_provider_prompt": Mock(side_effect=lambda chat, prompt, files: prompt + (" [synthetic attachment context]" if files else "")),
+            "build_user_provider_prompt": Mock(side_effect=lambda chat, prompt, files, **kwargs: prompt + (" [synthetic attachment context]" if files else "")),
             "should_recover_codex_resume": Mock(return_value=False),
             "collect_manifest": AsyncMock(), "collect_recent_leftover_manifests": AsyncMock(),
             "publish_turn_code_diff": AsyncMock(), "record_runtime_success": Mock(),
@@ -234,12 +234,14 @@ class GoalFollowupLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(self.active["codex_goal_steer_queue"], asyncio.Queue)
         return runner
 
-    def followup(self, **extra):
+    def followup(self, *, owner=None, **extra):
         selected = {"queued_id": f"queued-{len(self.requests) + 1}", "backend": "codex",
             "prompt": "Please check this too", "file_ids": [],
             "client_capabilities": ["codex_goal_steer_v1"], **extra}
         self.ns["QUEUED_TURNS"]["chat"] = deque([selected])
-        task = asyncio.create_task(self.ns["_run_queued_turn_now_once"]("chat", selected["queued_id"], require_native=True))
+        task = asyncio.create_task(self.ns["_run_queued_turn_now_once"](
+            "chat", selected["queued_id"], require_native=True, codex_followup_owner=owner,
+        ))
         self.tasks.append(task)
         return task, selected
 
@@ -264,6 +266,88 @@ class GoalFollowupLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.goal["status"] = "complete"
         self.turn.push("turn/completed", provider_turn=turn, turn={"id": turn, "status": "completed"})
         await asyncio.wait_for(runner, 5)
+
+    async def test_ordinary_followup_preserves_authority_and_native_turn_without_goals(self):
+        self.session.pop("codex_goal")
+        self.ns["CODEX_GOALS_ENABLED"] = False
+        runner = await self.start()
+        self.turn.push("item/completed", item={
+            "type": "agentMessage", "id": "before", "phase": "commentary", "text": "Before",
+        })
+        self.after_ack = True
+        owner = ("operation", "thread", "turn-1")
+        for i in range(2):
+            task, row = self.followup(owner=owner, prompt=f"Follow-up {i}", client_request_id=f"request_{i}")
+            result = await asyncio.wait_for(task, 5)
+            event = result["event"]
+            self.assertEqual((result["interrupted"], event["type"], event["run_id"]), (False, "turn_steered", "operation"))
+            self.assertEqual((event["queued_id"], event["provider_message_id"]), (row["queued_id"], row["queued_id"]))
+            self.assertEqual((event["provider_turn_id"], event["client_request_id"]), ("turn-1", f"request_{i}"))
+            self.assertTrue(event["native_followup"] and event["native_steer"] and event["provider_user_authored"])
+            self.assertNotIn("purpose", event)
+            self.assertNotIn("native_goal_steer", event)
+            self.assertEqual(self.calls[i][3]["client_user_message_id"], row["queued_id"])
+            self.assertIs(self.calls[i][3]["notification_subscription"], self.turn._subscription)
+            self.assertEqual(self.authority["source_user_instruction"], f"Follow-up {i}")
+        await self.wait(lambda: any(payload.get("text") == "after" for _, payload in self.events))
+        transcript = [row.get("text") or row.get("prompt") for kind, row in self.events
+                      if kind in {"reasoning_summary", "turn_steered"}]
+        self.assertEqual(transcript[:3], ["Before", "Follow-up 0", "after"])
+        self.assertEqual(transcript.count("Follow-up 1"), 1)
+        self.assertIs(self.ns["CROSS_CHAT_CAPABILITIES"]["operation"], self.authority)
+        self.assertIs(self.ns["CURRENT_TURNS"]["chat"], self.current)
+        self.assertEqual(self.manager.start_turn.await_count, 1)
+        self.assertFalse({kind for kind, _ in self.events} & {"turn_stopped", "turn_finished", "turn_started"})
+        self.turn.interrupt.assert_not_awaited()
+        for call in self.forbidden.values():
+            call.assert_not_called()
+        await self.finish_runner(runner)
+
+    async def test_ordinary_followup_leaves_incompatible_or_replaced_turn_in_queue(self):
+        self.session.pop("codex_goal")
+        runner = await self.start()
+        for owner, fields in (
+            (("operation", "thread", "finished-turn"), {}),
+            (("operation", "thread", "turn-1"), {"team_references": [{"team": "example"}]}),
+        ):
+            task, row = self.followup(owner=owner, **fields)
+            result = await asyncio.wait_for(task, 5)
+            self.assertTrue(result["deferred"])
+            self.assertEqual(list(self.ns["QUEUED_TURNS"]["chat"]), [row])
+        self.assertEqual(self.calls, [])
+        self.forbidden["stop_turn"].assert_not_called()
+        await self.finish_runner(runner)
+
+    async def test_ordinary_followup_rechecks_owner_at_transport_write(self):
+        self.session.pop("codex_goal")
+        runner = await self.start()
+        async def change_turn():
+            self.active["provider_turn_id"] = "turn-2"
+        self.before_rpc = change_turn
+        task, row = self.followup(owner=("operation", "thread", "turn-1"))
+        with self.assertRaises(self.ns["NativeSteerHandoffError"]) as error:
+            await asyncio.wait_for(task, 5)
+        self.assertTrue(error.exception.safe_to_requeue)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(list(self.ns["QUEUED_TURNS"]["chat"]), [row])
+        self.assertFalse(row.get("_native_delivery_fenced") or row.get("_paused_after_stop"))
+        self.forbidden["stop_turn"].assert_not_called()
+        await self.finish_runner(runner)
+
+    async def test_stop_before_ordinary_followup_write_preserves_explicit_queue_hold(self):
+        self.session.pop("codex_goal")
+        runner = await self.start()
+        async def stop_owner():
+            self.active["stop_requested"] = True
+        self.before_rpc = stop_owner
+        task, row = self.followup(owner=("operation", "thread", "turn-1"))
+        with self.assertRaises(self.ns["NativeSteerHandoffError"]) as error:
+            await asyncio.wait_for(task, 5)
+        self.assertTrue(error.exception.safe_to_requeue)
+        self.assertEqual(self.calls, [])
+        self.assertTrue(row["_paused_after_stop"])
+        self.assertIn("turn_queue_paused", [kind for kind, _ in self.events])
+        await self.finish_runner(runner)
 
     async def test_initial_goal_turn_with_runtime_authority_steers_same_run_once(self):
         runner = await self.start()
@@ -305,7 +389,7 @@ class GoalFollowupLifecycleTests(unittest.IsolatedAsyncioTestCase):
         runner = await self.start()
         task, _ = self.followup(file_ids=["synthetic-private-file"], display_file_ids=["synthetic-visible-file"])
         await asyncio.wait_for(task, 5)
-        self.ns["build_user_provider_prompt"].assert_called_once_with("chat", "Please check this too", ["synthetic-private-file"])
+        self.ns["build_user_provider_prompt"].assert_called_with("chat", "Please check this too", ["synthetic-private-file"], require_files=True)
         self.assertIn("synthetic attachment context", self.calls[0][2][0]["text"])
         event = next(row for kind, row in self.events if kind == "turn_steered")
         self.assertEqual(event["file_ids"], ["synthetic-visible-file"])

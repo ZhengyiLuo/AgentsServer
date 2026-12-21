@@ -12,6 +12,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from public_chat_transcript import is_native_user_followup
 
 
 FUNCTIONS = {
@@ -27,7 +28,6 @@ FUNCTIONS = {
     "semantic_timeline_event_identity", "semantic_timeline_event_is_display",
     "semantic_timeline_event_is_completed_commentary", "semantic_timeline_event_is_trace_anchor",
     "semantic_timeline_event_is_claude_output",
-    "is_native_goal_steer_event",
 }
 CONSTANTS = {
     "TIMELINE_INDEX_PROJECTION_VERSION", "TIMELINE_INDEX_HIDDEN_TYPES", "TIMELINE_INDEX_JOB_TYPES",
@@ -53,6 +53,7 @@ def load_index(path: Path):
                     constants[target.id] = ast.literal_eval(node.value)
     assert set(constants) == CONSTANTS
     namespace = {
+        "is_native_goal_steer_event": is_native_user_followup,
         **constants, "re": re, "json": json, "Path": Path, "deque": deque, "suppress": suppress,
         "BACKEND_CODEX": "codex", "BACKEND_CLAUDE": "claude", "DEFAULT_BACKEND": "codex",
         "FORK_INTERNAL_PURPOSES": set(), "TIMELINE_IMPORTED_PROMPT_HIDDEN_FIELD": "_agentsdock_imported_prompt_hidden",

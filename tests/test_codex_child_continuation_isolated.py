@@ -166,6 +166,30 @@ class CodexChildContinuationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.turn._closed)
         self.assertEqual(self.client._subscriptions, set())
 
+    async def test_native_user_followup_keeps_child_collection_on_original_owner(self):
+        runner = await self.start_ordinary()
+        self.spawn()
+        await self.settle_callbacks()
+        send, _ = ordinary_fixture.GoalFollowupLifecycleTests.followup(
+            self, owner=("operation", "thread", "turn-1"), prompt="Check the other result too",
+        )
+        result = await asyncio.wait_for(send, 5)
+        self.assertTrue(result["native_followup"])
+        self.answer("First result")
+        self.completed()
+        await self.wait(lambda: self.active.get("codex_child_continuation_waiting"))
+        self.assertFalse(runner.done())
+        self.child_completed()
+        self.route("turn/started", turn_id="turn-2", turn={"id": "turn-2", "status": "inProgress"})
+        self.answer("Result from the same child", turn_id="turn-2")
+        self.completed(turn_id="turn-2")
+        await asyncio.wait_for(runner, 5)
+        self.assertEqual([row["text"] for kind, row in self.events if kind == "assistant_text"],
+                         ["First result", "Result from the same child"])
+        self.manager.start_turn.assert_awaited_once()
+        self.client.interrupt_turn.assert_not_awaited()
+        self.assertIs(self.ns["CROSS_CHAT_CAPABILITIES"]["operation"], self.authority)
+
     async def test_child_terminal_does_not_release_owner_before_native_followup(self):
         runner = await self.start_ordinary()
         self.spawn()

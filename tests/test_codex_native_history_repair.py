@@ -235,6 +235,28 @@ class CodexNativeHistoryRepairTests(unittest.TestCase):
         self.assertIsNone(self.cache.project_event("chat", self.native[0]))
         self.assertEqual(before, (self.events.read_bytes(), self.source.read_bytes()))
 
+    def test_ordinary_followup_replay_requires_the_accepted_native_turn_and_message_receipt(self):
+        self.native[0].update(type="turn_steered", backend="codex", native_followup=True,
+            native_steer=True, provider_user_authored=True, provider_turn_id="turn-1",
+            queued_id="queued-1", provider_message_id="queued-1")
+        for changes, matched in (({}, True), ({"provider_turn_id": "some-other-turn"}, False),
+                                 ({"provider_message_id": "queued-2"}, False)):
+            with self.subTest(changes=changes):
+                self.native[0].update(provider_turn_id="turn-1", provider_message_id="queued-1")
+                self.native[0].update(changes)
+                self.fixture()
+                self.cache = CodexNativeHistoryRepairCache()
+                self.prepare()
+                source_item = self.parse(self.raw[0])
+                projected = self.cache.project_event("chat", self.imports[0])
+                filtered = self.filter_with_source([source_item])
+                if matched:
+                    self.assertEqual(projected["prompt"], "")
+                    self.assertEqual(filtered[0]["provider_origin"]["native_event_id"], "native-input-1")
+                else:
+                    self.assertIsNone(projected)
+                    self.assertEqual(filtered, [source_item])
+
     def test_goal_owned_followup_keeps_source_proof_without_run_wide_reply_credit(self):
         self.goal_steer_fixture()
         for event in self.native[:3]:

@@ -21,6 +21,7 @@ import time
 from typing import Callable
 from datetime import datetime
 
+from public_chat_transcript import is_native_user_followup
 from claude_history_repair import (
     MAX_EVENTS_BYTES, MAX_KEYS, MAX_SESSIONS, MAX_TARGETS,
     _DIGEST, _Unproven, _records, _stamp, _text_key,
@@ -212,18 +213,11 @@ def _native_event_identity(event: dict) -> dict:
             if key in event and (type(event[key]) is int or isinstance(event[key], str) and len(event[key]) <= 256)}
 
 
-def _native_goal_steer_turn(event: dict) -> str | None:
-    """Accepted goal follow-ups already have a user bubble in this chat.
-
-    Keep their exact native turn: one goal run can span many provider turns,
-    including later genuine messages with identical text.
-    """
+def _native_followup_turn(event: dict) -> str | None:
+    """Bind accepted user input to the exact native turn, including under goals."""
     turn = event.get("provider_turn_id")
-    if (event.get("type") == "turn_steered" and event.get("backend") == "codex"
-        and event.get("purpose") == "codex_goal_resume"
-        and event.get("native_goal_steer") is True and event.get("native_steer") is True
-        and event.get("provider_user_authored") is True
-        and isinstance(turn, str) and 0 < len(turn) <= 256):
+    if (event.get("backend") == "codex" and isinstance(turn, str) and 0 < len(turn) <= 256
+            and is_native_user_followup(event)):
         return turn
     return None
 
@@ -1104,11 +1098,11 @@ def _prove_native_replays(session_id: str, provider_id: str, events: Path, sourc
                         owned = owners.setdefault((thread, turn), set())
                         retained += run not in owned
                         owned.add(run)
-            if event.get("purpose") == "codex_goal_resume" and not _native_goal_steer_turn(event):
+            if event.get("purpose") == "codex_goal_resume" and not _native_followup_turn(event):
                 # Goal replies use exact item/turn proof, never run-wide text
                 # credit. Accepted user steers still need source-occurrence proof.
                 continue
-            kind = "user" if event.get("type") == "turn_started" or _native_goal_steer_turn(event) else "assistant" if event.get("type") in ("assistant_text", "reasoning_summary", "turn_finished") else None
+            kind = "user" if event.get("type") == "turn_started" or _native_followup_turn(event) else "assistant" if event.get("type") in ("assistant_text", "reasoning_summary", "turn_finished") else None
             body = event.get("prompt") if kind == "user" else event.get("result_text") if event.get("type") == "turn_finished" else event.get("text")
             if kind and isinstance(body, str) and body and len(body) <= 4 * 1024 * 1024:
                 native.setdefault((run, kind, _text_key(body)), []).append(_native_event_identity(event))
@@ -1624,7 +1618,7 @@ def filter_native_codex_history_items(session_id: str, provider_id: str, events:
                     owned = owners.setdefault(turn_id, set())
                     owner_count += run not in owned
                     owned.add(run)
-            steer_turn = _native_goal_steer_turn(event)
+            steer_turn = _native_followup_turn(event)
             if event.get("purpose") == "codex_goal_resume" and not steer_turn:
                 # Keep exact public reply identity for source-prefix ownership,
                 # without granting equal-text credit to every reply in the goal.

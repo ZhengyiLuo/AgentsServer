@@ -9,6 +9,7 @@ import unittest
 from tests.test_async_chat_timeline_index_isolated import load_index
 from tests.test_codex_history_metadata_isolated import projection
 from public_chat_transcript import make_public_event_projector, read_public_transcript
+from interactive_chat_projection import IncrementalChatTranscript
 from codex_history_repair import filter_native_codex_history_items
 
 
@@ -149,6 +150,26 @@ class GoalFollowupProjectionTests(unittest.TestCase):
             self.write([self.events[0], invalid])
             result = read_public_transcript(self.path, lambda item: item)
             self.assertEqual([item["text"] for item in result["messages"]], ["Original goal request"])
+
+
+class OrdinaryCodexFollowupProjectionTests(unittest.TestCase):
+    def test_live_share_and_snapshot_include_only_the_acknowledged_followup(self):
+        original = event(1, "turn_started", purpose=None, prompt="Original request")
+        accepted = {**followup(3), "purpose": None, "native_goal_steer": False,
+                    "native_followup": True, "provider_turn_id": "same-turn", "provider_message_id": "queued-3"}
+        unaccepted = {**accepted, "id": "event-4", "seq": 4, "queued_id": "queued-4",
+                      "prompt": "An unacknowledged input"}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "events.jsonl"
+            live = IncrementalChatTranscript(path, lambda item: item)
+            path.write_text(json.dumps(original) + "\n", encoding="utf-8")
+            self.assertEqual([row["text"] for row in live.load()["messages"]], ["Original request"])
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(accepted) + "\n" + json.dumps(unaccepted) + "\n")
+            for result in (live.load(), read_public_transcript(path, lambda item: item)):
+                self.assertEqual([(item["role"], item["text"]) for item in result["messages"]],
+                                 [("user", original["prompt"]), ("user", accepted["prompt"])])
+                self.assertNotIn("provider_message_id", json.dumps(result["messages"]))
 
 
 class ClaudeFollowupProjectionTests(GoalFollowupProjectionTests):

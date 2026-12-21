@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import agent_server
 
 
-class ConsumedGoalQueueRecoveryTests(unittest.IsolatedAsyncioTestCase):
+class ConsumedQueueRecoveryFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.scope = ExitStack()
         self.addCleanup(self.scope.close)
@@ -77,6 +77,32 @@ class ConsumedGoalQueueRecoveryTests(unittest.IsolatedAsyncioTestCase):
             "ts": "2026-09-21T23:57:15Z", **event,
         }) + "\n" for seq, event in enumerate(events, 1)))
 
+
+class ConsumedCodexFollowupRecoveryTests(ConsumedQueueRecoveryFixture):
+    async def test_ordinary_codex_native_followup_is_consumed_only_with_its_own_receipt(self) -> None:
+        events = self.incident_events()
+        for record in events[-2:]:
+            record.pop("native_goal_steer")
+            record.pop("purpose", None)
+            record["native_followup"] = True
+        events[-1]["provider_message_id"] = self.queued_id
+        for changes, consumed in (({}, True), ({"provider_message_id": "other-row"}, False),
+                                  ({"provider_turn_id": ""}, False), ({"provider_generated": True}, False)):
+            with self.subTest(changes=changes):
+                self.write_events([*events[:-1], {**events[-1], **changes}])
+                agent_server.QUEUED_TURNS.clear()
+                recovered = await agent_server.recover_queued_turns_after_start()
+                await self.settle()
+                self.assertEqual(recovered, (0 if consumed else 1, 0))
+                rows = await agent_server.queued_turns_snapshot(self.session_id)
+                if consumed:
+                    self.assertEqual(rows, [])
+                else:
+                    self.assertEqual(rows[0]["pause_reason"], "delivery_uncertain")
+                self.launch.assert_not_awaited()
+
+
+class ConsumedGoalQueueRecoveryTests(ConsumedQueueRecoveryFixture):
     async def test_startup_recovery_does_not_redeliver_acknowledged_goal_followup(self) -> None:
         self.write_events(self.incident_events())
         recovery = await agent_server.recover_queued_turns_after_start()

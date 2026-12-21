@@ -125,7 +125,7 @@ class NativeGoalSteerTests(unittest.IsolatedAsyncioTestCase):
             "provider_route_snapshot_allows_native_steer": lambda value: not value,
             "normalized_provider_cross_chat_route_snapshot": lambda value: value or [],
             "queued_codex_runtime_matches_active": lambda *args: True,
-            "build_user_provider_prompt": lambda chat, prompt, files: prompt,
+            "build_user_provider_prompt": lambda chat, prompt, files, **kwargs: prompt,
             "clean_assistant_text": lambda text: text.strip(),
             "codex_app_server_tool": lambda item: None,
             "project_codex_notification": Mock(),
@@ -433,7 +433,7 @@ class NativeGoalSteerTests(unittest.IsolatedAsyncioTestCase):
         request = self.request()
         exact_user_text = "  Do not deploy. Ask the other chat for a read-only investigation. 😀\n"
         request["selected"]["prompt"] = exact_user_text
-        self.ns["build_user_provider_prompt"] = lambda _chat, prompt, _files: prompt + "[Prepared file context]"
+        self.ns["build_user_provider_prompt"] = lambda _chat, prompt, _files, **kwargs: prompt + "[Prepared file context]"
         original_rpc = self.manager.steer_turn_with_notification_watermark
 
         async def rpc(*args, **kwargs):
@@ -727,7 +727,8 @@ class NativeGoalSteerTests(unittest.IsolatedAsyncioTestCase):
                         result = await self.ns["commit_codex_goal_steer"](
                             "chat", "operation", "thread", "" if ordinary else "reservation", pending,
                         )
-                        builder.assert_called_once_with("chat", "Status report!", files)
+                        builder.assert_called_with("chat", "Status report!", files, require_files=True)
+                        self.assertEqual(builder.call_count, 2 if files else 1)
                         self.assertEqual(self.calls[0][2], [{"type": "text", "text": builder.return_value, "text_elements": []}])
                         self.assertEqual(self.active, active_before)
                         self.assertEqual(self.current, current_before)
@@ -867,7 +868,8 @@ class NativeGoalSteerTests(unittest.IsolatedAsyncioTestCase):
                     await self.ns["commit_codex_goal_steer"](
                         "chat", "operation", "thread", "" if ordinary else "reservation", pending,
                     )
-                    builder.assert_called_once_with("chat", selected["prompt"], selected["file_ids"])
+                    builder.assert_called_with("chat", selected["prompt"], selected["file_ids"], require_files=True)
+                    self.assertEqual(builder.call_count, 2)
                     self.assertEqual(self.calls[0][2], [
                         {"type": "text", "text": compiled_prompt, "text_elements": []},
                     ])

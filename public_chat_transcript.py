@@ -25,25 +25,25 @@ class PublicTranscriptError(ValueError):
     pass
 
 
-def _is_goal_followup(event: dict) -> bool:
-    return bool(
-        event.get("type") == "turn_steered"
-        and event.get("native_steer") is True
-        and event.get("provider_user_authored") is True
-        and (
-            (event.get("native_goal_steer") is True
-             and event.get("backend") == "codex"
-             and event.get("purpose") == "codex_goal_resume")
-            or (event.get("native_followup") is True
-                and event.get("backend") == "claude"
-                and event.get("purpose") is None
-                and event.get("provider_generated") is not True
-                and isinstance(event.get("provider_message_id"), str)
-                and event["provider_message_id"].strip())
-        )
-        and isinstance(event.get("run_id"), str)
-        and event["run_id"].strip()
-    )
+def is_native_user_followup(event: dict) -> bool:
+    """An acknowledged human input inside a native turn that keeps its owner."""
+    if (event.get("type") != "turn_steered" or event.get("native_steer") is not True
+            or event.get("provider_user_authored") is not True
+            or not isinstance(event.get("run_id"), str) or not event["run_id"].strip()):
+        return False
+    backend = event.get("backend")
+    if backend == "codex" and event.get("purpose") == "codex_goal_resume":
+        return event.get("native_goal_steer") is True
+    message_id = event.get("provider_message_id")
+    if (event.get("native_followup") is not True or event.get("purpose") is not None
+            or event.get("provider_generated") is True
+            or not isinstance(message_id, str) or not message_id.strip()):
+        return False
+    if backend == "claude":
+        return True
+    turn_id = event.get("provider_turn_id")
+    return (backend == "codex" and isinstance(turn_id, str) and bool(turn_id.strip())
+            and message_id == event.get("queued_id"))
 
 
 def _public_timestamp(value):
@@ -151,7 +151,7 @@ def make_public_event_projector(
             raise PublicTranscriptError("Chat history has an invalid run identity")
         if len(run) > 1024:
             raise PublicTranscriptError("Chat history has an oversized run identity")
-        if kind == "turn_started" or _is_goal_followup(event):
+        if kind == "turn_started" or is_native_user_followup(event):
             private_segments.discard(run)
         purpose = event.get("purpose")
         internal = (
@@ -166,7 +166,7 @@ def make_public_event_projector(
         if run in private_runs or run in private_segments or not event_is_visible(event):
             return None
         projected = project_provider_event(event, session_id)
-        if kind != "turn_started" and not _is_goal_followup(event):
+        if kind != "turn_started" and not is_native_user_followup(event):
             return projected
         prompt = projected.get("prompt")
         if not isinstance(prompt, str):
@@ -248,7 +248,7 @@ def read_public_transcript(
                 kind = raw.get("type")
                 if not isinstance(kind, str):
                     raise PublicTranscriptError("Chat history contains an invalid event type")
-                if kind not in {"turn_started", "assistant_text", "turn_finished", "reasoning_summary", "artifact_created"} and not _is_goal_followup(raw):
+                if kind not in {"turn_started", "assistant_text", "turn_finished", "reasoning_summary", "artifact_created"} and not is_native_user_followup(raw):
                     continue
                 if kind == "reasoning_summary" and raw.get("phase") != "commentary":
                     continue
@@ -264,12 +264,12 @@ def read_public_transcript(
                 # actual user attachment or committed artifact. Tool payloads,
                 # arbitrary Markdown paths and final receipts grant no media.
                 videos = []
-                if kind in {"turn_started", "artifact_created"} or _is_goal_followup(event):
+                if kind in {"turn_started", "artifact_created"} or is_native_user_followup(event):
                     try:
                         videos = normalize_shared_chat_videos(event.get("shared_videos", []))
                     except ValueError as exc:
                         raise PublicTranscriptError("Chat history has invalid shared video metadata") from exc
-                if kind == "turn_started" or _is_goal_followup(event):
+                if kind == "turn_started" or is_native_user_followup(event):
                     outputs.pop(run, None)
                     role, text = "user", event.get("prompt")
                 elif kind == "artifact_created":

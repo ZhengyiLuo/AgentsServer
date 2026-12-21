@@ -277,9 +277,60 @@ class HistoryResponsivenessTests(unittest.IsolatedAsyncioTestCase):
                 await server.post_turn(self.sid, server.TurnRequest(prompt="different", client_request_id="request_one"))
             self.assertEqual(error.exception.status_code, 409)
 
+    def test_steer_prompt_requires_every_selected_file_to_exist_and_belong_to_this_chat(self):
+        file_id = "file_" + "a" * 16
+        registry = self.root / "files"
+        folder = registry / file_id
+        folder.mkdir(parents=True)
+        meta = {"id": file_id, "session_id": self.sid, "filename": "note.txt",
+                "path": str(folder / "note.txt"), "content_type": "text/plain"}
+        (folder / "meta.json").write_text(json.dumps(meta))
+        with patch.object(server, "FILES_ROOT", registry):
+            with self.assertRaises(server.HTTPException):
+                server.build_user_provider_prompt(self.sid, "", [file_id], require_files=True)
+            (folder / "note.txt").write_text("attachment")
+            self.assertIn(str(folder / "note.txt"), server.build_user_provider_prompt(self.sid, "", [file_id], require_files=True))
+            with self.assertRaises(server.HTTPException):
+                server.build_user_provider_prompt("other-chat", "", [file_id], require_files=True)
+
+    async def test_steer_submission_uses_exact_receipt_and_preserves_ordinary_queue_mode(self):
+        owner = {"transport": server.CODEX_TRANSPORT_APP_SERVER, "run_id": "run", "provider_turn_ready": True,
+                 "provider_thread_id": "thread", "provider_turn_id": "turn"}
+        queued = {"queued": True, "queued_id": "fresh", "session": self.sess,
+                  "event": {"type": "turn_queued", "queued_id": "fresh"}}
+        event = {"type": "turn_steered", "queued_id": "fresh", "run_id": "run"}
+        with patch.dict(server.ACTIVE, {self.sid: owner}), \
+                patch.object(server, "start_turn", AsyncMock(return_value=queued)) as start, \
+                patch.object(server, "run_queued_turn_now", AsyncMock(return_value={"event": event, "run_id": "run"})) as deliver:
+            self.assertEqual(await server.post_turn(self.sid, server.TurnRequest(prompt="queue")), queued)
+            deliver.assert_not_awaited()
+            req = server.TurnRequest(prompt="send", delivery_mode="steer")
+            result = await server.post_turn(self.sid, req)
+            self.assertEqual((result["queued"], result["steered"], result["event"]), (False, True, event))
+            deliver.assert_awaited_once_with(self.sid, "fresh", codex_followup_owner=("run", "thread", "turn"))
+            start.return_value = {"queued": False, "run_id": "new"}
+            self.assertEqual(await server.post_turn(self.sid, req), start.return_value)
+            self.assertEqual(deliver.await_count, 1)
+
+    async def test_steer_receipt_recovers_fence_and_accepted_event_without_resending(self):
+        req_id = "request_steer"
+        value = {"request_id": req_id, "delivery_mode": "steer", "journal": None}
+        queued = {"type": "turn_queued", "client_request_id": req_id, "queued_id": "queued-one"}
+        fenced = {"type": "turn_queue_delivery_fenced", "queued_id": "queued-one"}
+        event = {"type": "turn_steered", "backend": "codex", "run_id": "run", "queued_id": "queued-one",
+                 "provider_message_id": "queued-one", "provider_turn_id": "turn", "native_steer": True,
+                 "native_followup": True, "provider_user_authored": True}
+        self.events.write_text("".join(json.dumps(row) + "\n" for row in (queued, fenced)))
+        self.assertTrue(server.recover_turn_receipt(self.sid, value)["delivery_uncertain"])
+        with self.events.open("a") as stream:
+            stream.write(json.dumps(event) + "\n")
+        self.assertEqual(server.recover_turn_receipt(self.sid, value),
+                         {"queued": False, "steered": True, "run_id": "run", "event": event})
+
     async def test_receipt_recovers_crash_after_durable_acceptance(self):
         request = server.TurnRequest(prompt="hello", client_request_id="request_crash")
-        fingerprint = hashlib.sha256(json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        # A durable request accepted by a pre-steering server must still match.
+        fingerprint = hashlib.sha256(json.dumps(request.model_dump(mode="json", exclude={"delivery_mode"}), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         value = {"request_id": request.client_request_id, "fingerprint": fingerprint,
                  "status": "pending", "journal": server.history_file_stamp(self.events)}
         server.write_turn_receipt(server.turn_receipt_path(self.sid, request.client_request_id), value)

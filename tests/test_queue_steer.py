@@ -2543,7 +2543,9 @@ class RunQueuedTurnNowTests(unittest.IsolatedAsyncioTestCase):
             _queued_id: str,
             *,
             require_native: bool = False,
+            codex_followup_owner=None,
         ) -> dict[str, object]:
+            self.assertIsNone(codex_followup_owner)
             if require_native:
                 raise agent_server.NonNativeForceSendRequiresLifecycleLock
             transition_started.set()

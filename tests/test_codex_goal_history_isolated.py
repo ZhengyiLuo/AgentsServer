@@ -16,6 +16,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from public_chat_transcript import is_native_user_followup
 from unittest.mock import AsyncMock, Mock
 import uuid
 import session_unread
@@ -42,7 +43,6 @@ FUNCTIONS = {
     "should_bump_session_updated_at", "update_session_event_metadata",
     "clear_imported_active_runs", "prepare_codex_goal_history_repair",
     "sync_history_search_index", "history_search_event_record",
-    "is_native_goal_steer_event",
 }
 GOAL = (
     '<codex_internal_context source="goal">\n'
@@ -81,6 +81,7 @@ def load_projection():
         module="__future__", names=[ast.alias(name="annotations")], level=0,
     ), *selected], type_ignores=[]))
     namespace = {
+        "is_native_goal_steer_event": is_native_user_followup,
         "re": re, "datetime": datetime, "hashlib": hashlib, "hmac": hmac,
         "json": json, "deque": deque, "uuid": uuid, "suppress": suppress, "Path": Path,
         "asyncio": asyncio, "threading": threading, "QUEUE_CHECKPOINT_DIRTY": set(),

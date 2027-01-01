@@ -178,7 +178,9 @@ class CodexSaveTests(unittest.IsolatedAsyncioTestCase):
             store = provider.ProviderStore(Path(temporary))
             store.save({"base_url": "https://fixture.invalid/v1", "api_key": KEY, "connection_verified": True})
             old = store.revision()
-            async def replace(value): store.save(value)
+            async def replace(value, *, account_id):
+                self.assertIsNone(account_id)
+                store.save(value)
             ns = {"asyncio": asyncio, "CODEX_PROVIDER_SETTINGS_LOCK": asyncio.Lock(), "CODEX_PROVIDER_STORE": store,
                   "HTTPException": HTTPException, "replace_codex_provider_settings": replace, "suppress": suppress}
             tree = ast.parse((Path(__file__).parents[1] / "agent_server.py").read_text())

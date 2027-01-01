@@ -102,8 +102,8 @@ class DeleteSavedForkTests(unittest.IsolatedAsyncioTestCase):
         import asyncio
         import local_session_ownership
         source = Path(__file__).parents[1] / "agent_server.py"
-        selected = [node for node in ast.parse(source.read_text()).body if isinstance(node, ast.AsyncFunctionDef)
-                    and node.name in {"delete_side_chat_native_forks", "protected_provider_history"}]
+        selected = [node for node in ast.parse(source.read_text()).body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name in {"delete_side_chat_native_forks", "protected_provider_history", "native_account_env"}]
         scope = {"asyncio": asyncio, "CODEX_BIN": "codex", "runner_env": dict, "DEFAULT_BACKEND": "codex",
                  "BACKEND_CODEX": "codex", "local_session_ownership": local_session_ownership,
                  "local_history_import_guard": nullcontext, "other_local_instance_provider_keys": lambda **kwargs: {("codex", "foreign")},

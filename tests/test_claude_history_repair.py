@@ -22,6 +22,7 @@ def encode(events):
 def load_server_repair(cache):
     source = (Path(__file__).resolve().parents[1] / "agent_server.py")
     wanted = {
+        "native_history_root",
         "prepare_claude_history_metadata_repair",
         "project_legacy_imported_provider_event",
         "project_provider_history_event_for_egress",

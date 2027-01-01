@@ -25,6 +25,7 @@ from codex_history_repair import codex_public_item_origin, filter_native_codex_h
 
 SOURCE = (Path(__file__).resolve().parents[1] / "agent_server.py")
 FUNCTIONS = {
+    "native_history_root",
     "compact_import_text", "is_import_boilerplate", "text_from_content",
     "normalized_history_provider_origin", "normalized_history_item",
     "normalized_history_import_limit", "codex_user_item_has_human_provenance",
@@ -81,6 +82,7 @@ def load_projection():
         module="__future__", names=[ast.alias(name="annotations")], level=0,
     ), *selected], type_ignores=[]))
     namespace = {
+        "STORE": SimpleNamespace(sessions={}),
         "is_native_goal_steer_event": is_native_user_followup,
         "re": re, "datetime": datetime, "hashlib": hashlib, "hmac": hmac,
         "json": json, "deque": deque, "uuid": uuid, "suppress": suppress, "Path": Path,

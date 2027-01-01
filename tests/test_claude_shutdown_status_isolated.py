@@ -62,6 +62,7 @@ if late_shutdown:
     setup.body.extend(ast.parse('await finalize_sdk_run()').body)
     module = ast.fix_missing_locations(ast.Module(body=[setup], type_ignores=[]))
     namespace = {
+        "sess": {"backend": "claude"},
         "ClaudeSDKSupervisorClosed": ClaudeSDKSupervisorClosed,
         "SERVER_SHUTTING_DOWN": shutting_down,
         "STOPPED_RUNS": {"unrelated-run"}, "RUN_METADATA": {},

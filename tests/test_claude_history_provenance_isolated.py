@@ -28,6 +28,7 @@ from codex_history_repair import CodexNativeHistoryRepairCache, filter_native_co
 
 SOURCE = (Path(__file__).resolve().parents[1] / "agent_server.py")
 FUNCTIONS = {
+    "native_history_root",
     "compact_import_text", "is_import_boilerplate", "text_from_content", "message_text",
     "normalized_history_provider_origin", "normalized_history_item", "add_history_item",
     "codex_history_assistant_metadata",
@@ -445,6 +446,7 @@ class ImportedHistoryProvenanceTests(unittest.IsolatedAsyncioTestCase):
         # now correctly defers Codex imports instead of silently bypassing proof.
         self.projection["events_path"]("app-chat").touch()
         self.session = {"id": "app-chat", "backend": "claude", "claude_session_id": SESSION_ID}
+        self.projection["STORE"] = SimpleNamespace(sessions={"app-chat": self.session})
 
         async def durable(_session_id, specifications):
             return [{"seq": index + 1, "ts": "IMPORT-TIME", **payload} for index, (_kind, payload) in enumerate(specifications)]

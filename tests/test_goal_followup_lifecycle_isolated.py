@@ -141,7 +141,7 @@ class GoalFollowupLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         self.ns.update({
             "codex_provider": codex_provider,
-            "CODEX_PROVIDER_STORE": SimpleNamespace(for_session=lambda session: None),
+            "CODEX_PROVIDER_STORE": codex_provider.ProviderStore(self.root / "codex-provider"),
             "Path": Path, "CodexAppServerDisconnected": CodexAppServerDisconnected,
             "HTTPException": AdmissionHTTPException, "BACKEND_CLAUDE": "claude",
             "DEFAULT_BACKEND": "claude", "CODEX_TRANSPORT_APP_SERVER": "app_server",

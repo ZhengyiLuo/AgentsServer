@@ -715,6 +715,7 @@ class ForkSessionFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             agent_server.SESSION_LIFECYCLE_UPDATE_FIELDS,
             frozenset({
+                "provider_account_id",
                 "cwd",
                 "backend",
                 "codex_provider",

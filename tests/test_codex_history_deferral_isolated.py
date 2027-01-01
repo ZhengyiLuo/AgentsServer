@@ -20,6 +20,7 @@ from codex_history_repair import CodexNativeHistoryProofUnavailable
 SOURCE = (Path(__file__).resolve().parents[1] / "agent_server.py")
 PROVIDER = "11111111-2222-3333-4444-555555555555"
 FUNCTIONS = {
+    "native_history_root",
     "sync_provider_history", "import_session_history", "append_imported_history",
     "history_file_stamp", "history_commit_guard", "prepare_imported_history_items",
     "append_staged_imported_history", "filter_codex_history_for_import",

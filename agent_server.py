@@ -82,6 +82,7 @@ import codex_auth
 import provider_accounts
 from provider_account_runtime import account_runtime_env
 import codex_provider
+import codex_voice
 from codex_response_stream import CustomCodexAppServerManager
 import provider_connections
 import cursor_api_key
@@ -14581,6 +14582,7 @@ CODEX_APPROVAL_ITEM_CACHE: OrderedDict[
 CODEX_INTERACTIVE_CONTROL_THREADS: set[str] = set()
 CODEX_INTERACTIVE_CONTROL_THREAD_COUNTS: dict[str, int] = {}
 CODEX_NATIVE_ACTION_TASKS: dict[tuple[str, str], asyncio.Task[Any]] = {}
+VOICE_SESSIONS: dict[str, asyncio.Task[Any]] = {}
 # Exact reservation owner for a native-control terminal row that has released
 # BUSY but still blocks new admission until publication cleanup completes.
 CODEX_CONTROL_TERMINAL_FENCES: dict[str, str] = {}
@@ -48559,10 +48561,13 @@ def parse_codex_history_events(
     items: deque[dict[str, str]] = deque(
         maxlen=normalized_history_import_limit(limit)
     )
-    from codex_history_repair import CodexCompactionSummaryTracker
+    from codex_history_repair import CodexCompactionSummaryTracker, CodexVoiceHistoryTracker
     compaction = CodexCompactionSummaryTracker()
+    voice = CodexVoiceHistoryTracker()
     for event in events:
         compaction.discard_summary(items, event)
+        if voice.handoff(event):
+            continue
         append_codex_history_event(
             items,
             event,
@@ -49113,10 +49118,14 @@ def codex_transcript_metadata_records(path: Path) -> Iterator[dict[str, Any]]:
 
 def codex_transcript_preview(path: Path) -> str | None:
     """Return a short snippet of the first user message, for a local-session label."""
+    from codex_history_repair import CodexVoiceHistoryTracker
+    voice = CodexVoiceHistoryTracker()
     with suppress(OSError, ValueError):
         for index, event in enumerate(bounded_jsonl_events(path)):
             if index >= CODEX_TRANSCRIPT_SCAN_LINES:
                 break
+            if voice.handoff(event):
+                continue
             item = codex_history_event_item(event)
             if item is not None and item.get("kind") == "user" and item.get("provider_runtime_context") not in ("subagent_notification", "turn_aborted", "provider_notice"):
                 preview = item["text"]
@@ -49954,8 +49963,9 @@ def parse_provider_history_delta(
     from claude_goals import ClaudeGoalHistoryNormalizer, ClaudeLocalCommandHistoryNormalizer
     goal_history = ClaudeGoalHistoryNormalizer() if backend == BACKEND_CLAUDE else None
     local_commands = ClaudeLocalCommandHistoryNormalizer() if backend == BACKEND_CLAUDE else None
-    from codex_history_repair import CodexCompactionSummaryTracker
+    from codex_history_repair import CodexCompactionSummaryTracker, CodexVoiceHistoryTracker
     compaction = CodexCompactionSummaryTracker() if backend == BACKEND_CODEX else None
+    voice = CodexVoiceHistoryTracker(path, start) if backend == BACKEND_CODEX else None
     if goal_history is not None:
         goal_history.seed(path, start)
     if local_commands is not None:
@@ -49980,6 +49990,9 @@ def parse_provider_history_delta(
                 if codex_phase_context is not None:
                     codex_phase_context.clear()
                     codex_phase_context.update(prior_phase)
+        if voice is not None and voice.handoff(event):
+            cursor_offset = record_end
+            continue
         item = None
         prior_context = tracker.export_context() if tracker is not None else None
         if tracker is not None and event is None:
@@ -50391,12 +50404,12 @@ def history_timeline_message_keys(
                 # reply and every subsequent real user/assistant occurrence.
                 continue
             if (event_type == "turn_started" and event.get("backend") == BACKEND_CODEX
-                    and event.get("purpose") == "codex_goal_resume"
+                    and event.get("purpose") in ("codex_goal_resume", "codex_voice")
                     and event.get("imported") is not True and event.get("prompt") in (None, "")
                     and not event.get("file_ids")
                     and event.get("provider_user_authored") is not True):
-                # Resuming a native goal records a lifecycle boundary, not a
-                # provider user message. An empty ownership credit would block
+                # Native goals and voice can start without a provider user
+                # message. An empty ownership credit would block
                 # every subsequent assistant match in this cursor window.
                 continue
             if (event.get("purpose") == "codex_goal_resume" and event.get("imported") is not True
@@ -55813,6 +55826,11 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
                             stopping_owner["native_interrupt_sent"] = False
                     logger.warning("could not interrupt stopped Codex child continuation session=%s turn=%s", session_id, stopped_continuation_turn)
             return
+        voice = getattr(manager, "_agentsdock_voice_calls", {}).get(thread_id)
+        if voice is not None and voice.session_id == session_id:
+            subscription = voice.pending_turns.pop(incoming_turn_id, None)
+            if subscription is not None:
+                await adopt_codex_voice_turn(voice, incoming_turn_id, subscription)
         owner_session_id = session_id or quarantined_session_id
         if owner_session_id and not await codex_thread_has_local_run_owner(
             owner_session_id,
@@ -59513,7 +59531,7 @@ async def consume_codex_native_turn(
                         "codex_compaction_completed"
                         if operation == "compaction"
                         else "turn_finished"
-                        if goal_resume
+                        if goal_resume or operation == "voice"
                         else f"codex_{operation}_finished"
                     )
                     operation_label = {
@@ -59534,7 +59552,7 @@ async def consume_codex_native_turn(
                             "operation_id": operation_id,
                             "turn_id": turn_id,
                             "status": terminal_status,
-                            **({"backend": BACKEND_CODEX, "purpose": "codex_goal_resume"} if goal_resume else {}),
+                            **({"backend": BACKEND_CODEX, "purpose": f"codex_{operation}"} if goal_resume or operation == "voice" else {}),
                             "error": terminal_error,
                             "message": terminal_message,
                             **compaction_usage,
@@ -85272,6 +85290,8 @@ async def health() -> dict[str, Any]:
             "side_questions": side_questions.capability(),
             "provider_history_delete": {"backends": provider_history_delete_backends()},
             "provider_accounts_v1": {"version": 1, "available": bool(AGENT_TOKEN), "modes": provider_accounts.MODES},
+            "codex_voice_v1": {"version": 1, "account_settings": True, "available": bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC},
+            "gemini_voice_v1": {"version": 1, "available": bool(AGENT_TOKEN)},
             "codex_auth_v1": codex_auth.capability(available=bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC),
             "codex_provider_v1": {"available": bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC, "wire_api": "responses", "per_chat": True, "per_chat_models": True, "model_discovery": True, "model_compatibility": True},
             "provider_connections_v1": {"available": bool(AGENT_TOKEN), "per_chat": True, "backends": [BACKEND_CLAUDE, BACKEND_OPENCODE, BACKEND_CURSOR, BACKEND_GEMINI]},
@@ -91831,6 +91851,7 @@ async def _update_session(
                         session_id,
                         concise_error_message(exc),
                     )
+                await close_voice_session(session_id)
                 # Retire every tunnel before releasing the lifecycle lock.
                 # Otherwise a concurrent unarchive can admit a fresh tunnel
                 # between the durable archive write and this cleanup, causing
@@ -94963,6 +94984,7 @@ async def _delete_session(session_id: str, *, discard_updated_at: str | None = N
                 for thread_id in (str(session_provider_id(session) or ""),)
                 if thread_id
             }
+            await close_voice_session(session_id)
             await SIDE_QUESTIONS.close_session(session_id)
             await cancel_codex_interactions(
                 session_id,
@@ -101208,6 +101230,237 @@ async def bridge_port_tunnel(
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def adopt_codex_voice_turn(
+    call: codex_voice.VoiceCall, turn_id: str, subscription: Any,
+) -> None:
+    """Take ownership of a provider-started delegation, independent of call lifetime."""
+    session_id, thread_id, manager = call.session_id, call.thread_id, call.manager
+    reservation_id = f"codexcontrol_{uuid.uuid4().hex[:16]}"
+    operation_id = f"codexop_{uuid.uuid4().hex[:16]}"
+    pinned = False
+    handed_off = False
+    try:
+        await pin_codex_app_server_thread(thread_id, manager)
+        pinned = True
+        async with ACTIVE_LOCK:
+            if (not call.connected() or not call.is_current()
+                    or session_id in BUSY_SESSIONS or session_id in ACTIVE
+                    or session_id in SERVER_MAINTENANCE_SESSIONS
+                    or session_id in STOP_REQUESTS or stop_cleanup_in_progress(session_id)
+                    or CODEX_GOALS_RECONFIGURING or managed_server_update_blocker()):
+                return
+            session = STORE.sessions[session_id]
+            acquire_codex_interactive_control_lease(thread_id)
+            BUSY_SESSIONS.add(session_id)
+            CURRENT_TURNS[session_id] = {
+                "run_id": operation_id, "backend": BACKEND_CODEX, "purpose": "codex_voice",
+                "interactive_app_server": True, "codex_control_reservation_id": reservation_id,
+            }
+            active = ACTIVE[session_id] = {
+                **CURRENT_TURNS[session_id], "proc": None, "transport": CODEX_TRANSPORT_APP_SERVER,
+                "provider_thread_id": thread_id, "provider_session_id": thread_id,
+                "provider_turn_id": turn_id, "provider_turn_ready": True,
+                "codex_approval_policy": effective_codex_approval_policy(session),
+                "codex_native_operation": True, "codex_native_operation_kind": "voice",
+                "cwd": session.get("cwd") or DEFAULT_CWD, "started_at": time.time(),
+                "started_at_iso": now_iso(), "stop_requested": False,
+            }
+            task = asyncio.create_task(consume_codex_native_turn(
+                session_id, operation_id, "voice", manager, thread_id, reservation_id,
+                subscription, turn_id=turn_id,
+            ))
+            active["owner_task"] = task
+            register_codex_native_action(session_id, operation_id, task)
+            handed_off = True
+        await append_event(session_id, "turn_started", {
+            "run_id": operation_id, "backend": BACKEND_CODEX, "purpose": "codex_voice",
+            "provider_thread_id": thread_id, "provider_turn_id": turn_id,
+        })
+    finally:
+        if not handed_off:
+            subscription.close()
+            if pinned:
+                await unpin_codex_app_server_thread(manager, thread_id)
+
+
+def require_codex_voice_session(session_id: str) -> dict[str, Any]:
+    ensure_session_not_deleting(session_id)
+    session = STORE.sessions.get(session_id)
+    if not session or session.get("archived") or (session.get("backend") or DEFAULT_BACKEND) != BACKEND_CODEX:
+        raise codex_voice.VoiceError("Open an active Codex chat to use voice.")
+    if session.get("codex_provider") == "custom" or session.get("_codex_provider_pending"):
+        raise codex_voice.VoiceError("Codex voice requires a native account and a settled connection.")
+    if CODEX_TRANSPORT == CODEX_TRANSPORT_EXEC:
+        raise codex_voice.VoiceError("Codex voice requires the app-server transport.")
+    return session
+
+
+def codex_voice_owner(session_id: str, account: str | None, manager: CodexAppServerManager) -> bool:
+    selected = STORE.sessions.get(session_id)
+    return bool(
+        selected and not selected.get("archived") and session_id not in DELETING_SESSIONS
+        and (selected.get("backend") or DEFAULT_BACKEND) == BACKEND_CODEX
+        and selected.get("provider_account_id") == account == manager._agentsdock_account_id
+        and selected.get("codex_provider") != "custom" and manager._agentsdock_provider_revision is None
+        and existing_codex_app_server_manager(selected) is manager
+    )
+
+
+@app.get("/api/sessions/{session_id}/voice/settings")
+@app.post("/api/sessions/{session_id}/voice/settings")
+async def session_voice_settings(session_id: str, request: Request) -> JSONResponse:
+    require_native_admin_control(request)
+    voice = None
+    if request.method == "POST":
+        size, error = privileged_native_json_transport(
+            request, max_body_bytes=1024, label="Voice settings", require_content_length=False,
+        )
+        if not error:
+            error = await prebuffer_bounded_request_body(request, max_body_bytes=1024, declared_size=size)
+        if error:
+            raise HTTPException(*error)
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            raise HTTPException(400, "Invalid voice selection.") from None
+        if (not isinstance(body, dict) or set(body) != {"voice"}
+                or not isinstance(body["voice"], str) or not 0 < len(body["voice"]) <= 128):
+            raise HTTPException(400, "Select a single Codex voice.")
+        voice = body["voice"]
+    try:
+        async with session_lifecycle_lock(session_id):
+            session = require_codex_voice_session(session_id)
+            account = session.get("provider_account_id")
+            manager = await codex_app_server_manager(session)
+            await manager.start()
+
+        def current() -> bool:
+            return (codex_voice_owner(session_id, account, manager)
+                    and not STORE.sessions[session_id].get("_codex_provider_pending")
+                    and not getattr(manager, "_agentsdock_login_superseded", False))
+
+        result = await codex_voice.account_settings(manager, current, voice)
+    except codex_voice.VoiceError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Codex voice settings are unavailable for this account.") from None
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+def codex_voice_settings(session: dict[str, Any]) -> dict[str, Any]:
+    """Apply the chat's interactive policy to native turns that bypass turn/start."""
+    model, effort, tier = codex_runtime_settings(session)
+    reviewer = session.get("codex_approvals_reviewer")
+    settings = {
+        "approvalPolicy": effective_codex_approval_policy(session),
+        "approvalsReviewer": reviewer if reviewer in CODEX_APPROVAL_REVIEWERS else CODEX_DEFAULT_APPROVALS_REVIEWER,
+        "summary": "detailed",
+        "serviceTier": codex_app_server_service_tier(tier) if tier else None,
+    }
+    profile = str(session.get("codex_permission_profile") or CODEX_DEFAULT_PERMISSION_PROFILE or "").strip()
+    if profile:
+        settings["permissions"] = profile
+    else:
+        sandbox = session.get("codex_sandbox_mode") or CODEX_DEFAULT_SANDBOX_MODE
+        settings["sandboxPolicy"] = {"type": CODEX_SANDBOX_POLICY_TYPES[sandbox]}
+    if model:
+        settings["model"] = model
+    if effort:
+        settings["effort"] = effort
+    return settings
+
+
+async def run_codex_voice(ws: WebSocket, session_id: str, sdp: str) -> None:
+    async with session_lifecycle_lock(session_id):
+        session = require_codex_voice_session(session_id)
+        await wait_for_queue_recovery_admission(session_id)
+        await prepare_codex_login_turn(session)
+        account = session.get("provider_account_id")
+        settings = codex_voice_settings(session)
+        manager, thread_id, _ = await acquire_codex_control_thread(session_id, allow_active_control=True)
+        # Keep the thread pin and approval lease while listening. Release
+        # maintenance so typing, Stop and queue promotion remain available.
+        SERVER_MAINTENANCE_SESSIONS.discard(session_id)
+        retain_codex_manager_caller(manager, session_id)
+    calls = manager._agentsdock_voice_calls
+
+    def current() -> bool:
+        return (codex_voice_owner(session_id, account, manager)
+                and session_codex_thread_id(STORE.sessions[session_id]) == thread_id
+                and codex_session_id_for_thread(thread_id) == session_id)
+
+    call = codex_voice.VoiceCall(manager, thread_id, session_id, current)
+    try:
+        if thread_id in calls or not current():
+            raise codex_voice.VoiceError("This chat's native voice connection is unavailable.")
+        calls[thread_id] = call
+        try:
+            await call.run(ws, sdp, settings)
+        finally:
+            # Deliver any accepted delegation before dropping its subscription.
+            await manager.wait_for_notification_handler(project_codex_notification, thread_id)
+    finally:
+        if calls.get(thread_id) is call:
+            calls.pop(thread_id)
+        for pending in call.pending_turns.values():
+            pending.close()
+        release_codex_interactive_control_lease(thread_id)
+        await unpin_codex_app_server_thread(manager, thread_id)
+        schedule_codex_subagent_limit_application(session_id)
+
+
+async def close_voice_session(session_id: str) -> None:
+    task = VOICE_SESSIONS.get(session_id)
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@app.websocket("/api/sessions/{session_id}/voice/ws")
+async def session_voice(ws: WebSocket, session_id: str) -> None:
+    protocols = port_tunnel_requested_protocols(ws)
+    if (ws.query_params or privileged_native_browser_request_forbidden(ws)
+            or not port_tunnel_websocket_authorized(ws)
+            or protocols.count(codex_voice.PROTOCOL) != 1):
+        await ws.close(code=1008)
+        return
+    await ws.accept(subprotocol=codex_voice.PROTOCOL)
+    owner = asyncio.current_task()
+    try:
+        session = STORE.sessions.get(session_id)
+        if not session or session.get("archived") or session_id in DELETING_SESSIONS:
+            raise codex_voice.VoiceError("This chat is unavailable for voice.")
+        if session_id in VOICE_SESSIONS:
+            raise codex_voice.VoiceError("A voice call is already open in this chat.")
+        VOICE_SESSIONS[session_id] = owner
+        backend = session.get("backend") or DEFAULT_BACKEND
+        if backend == BACKEND_GEMINI:
+            from gemini_voice import serve_gemini_voice
+            await serve_gemini_voice(ws, session_id, session, PROVIDER_CONNECTION_STORE)
+            return
+        if backend != BACKEND_CODEX:
+            raise codex_voice.VoiceError("This provider does not support live voice.")
+        sdp = await codex_voice.receive_offer(ws)
+        if sdp:
+            await codex_voice.until_stopped(ws, run_codex_voice(ws, session_id, sdp))
+        await asyncio.wait_for(ws.send_json({"type": "closed"}), timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS)
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        # Provider errors can contain account details, transcripts or SDP.
+        message = str(exc) if isinstance(exc, codex_voice.VoiceError) else "Voice could not connect. Check the selected provider and try again."
+        with suppress(Exception):
+            await asyncio.wait_for(ws.send_json({"type": "error", "message": message}), timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS)
+    finally:
+        if VOICE_SESSIONS.get(session_id) is owner:
+            VOICE_SESSIONS.pop(session_id)
+        if ws.application_state.name != "DISCONNECTED":
+            with suppress(Exception):
+                await asyncio.wait_for(ws.close(), timeout=WEBSOCKET_SEND_TIMEOUT_SECONDS)
 
 
 @app.websocket("/api/sessions/{session_id}/ports/{port}/tunnel/ws")

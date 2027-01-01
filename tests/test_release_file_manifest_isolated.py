@@ -28,6 +28,7 @@ NEW_MODULES = {
     "provider_connections.py",
     "cursor_api_key.py",
     "other_account_runtime.py",
+    "codex_voice.py", "gemini_voice.py",
     "side_questions.py", "codex_side_question.py", "codex_side_chat_progress.py", "claude_side_question.py",
     "title_generation.py",
     "server_instances.py",

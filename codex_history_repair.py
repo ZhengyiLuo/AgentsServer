@@ -50,6 +50,72 @@ _COMPACTION_PREFIX = (
 )
 
 
+class CodexVoiceHistoryTracker:
+    """Suppress complete native voice handoffs only inside a recorded voice call."""
+
+    def __init__(self, path: Path | None = None, offset: int = 0):
+        self.path = path
+        self.offset = offset
+        self.in_call: bool | None = None
+
+    def _observe(self, payload: dict) -> None:
+        if not payload.get("realtime_session_id"):
+            return
+        if payload.get("type") in ("realtime_session_started", "transcript_segment"):
+            self.in_call = True
+        elif payload.get("type") == "realtime_session_closed":
+            self.in_call = False
+
+    def _seed(self) -> None:
+        # Read a bounded prior window only on a potential handoff across a cursor.
+        self.in_call = False
+        if self.path is None or not self.offset:
+            return
+        start = max(0, self.offset - 65536)
+        with self.path.open("rb") as stream:
+            stream.seek(start)
+            prior = stream.read(self.offset - start)
+        if start:
+            prior = prior.partition(b"\n")[2]
+        for line in prior.splitlines():
+            if b"realtime_item" not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict) and event.get("type") == "realtime_item" and isinstance(event.get("payload"), dict):
+                self._observe(event["payload"])
+
+    def handoff(self, event: dict | None) -> bool:
+        if not event or not isinstance(event.get("payload"), dict):
+            return False
+        payload = event["payload"]
+        if event.get("type") == "realtime_item":
+            self._observe(payload)
+            return False
+        if (self.in_call is False or event.get("type") != "response_item"
+                or payload.get("type") != "message" or payload.get("role") != "user"
+                or any(payload.get(k) for k in ("clientId", "clientUserMessageId", "client_id",
+                       "client_user_message_id", "provider_user_authored", "origin", "provider_origin"))):
+            return False
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        content = payload.get("content")
+        if (not isinstance(metadata, dict) or not metadata.get("turn_id")
+                or metadata.get("content_item_kinds") != ["user.text"]
+                or not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                or content[0].get("type") != "input_text"):
+            return False
+        text = content[0].get("text")
+        if (not isinstance(text, str) or not text.startswith("<realtime_delegation>\n  ")
+                or not text.endswith("</transcript_delta>\n</realtime_delegation>")
+                or "\n  <input>" not in text or "</input>\n  <transcript_delta>" not in text):
+            return False
+        if self.in_call is None:
+            self._seed()
+        return self.in_call is True
+
+
 class CodexCompactionSummaryTracker:
     """Match one native compaction response, never classify assistant wording.
 

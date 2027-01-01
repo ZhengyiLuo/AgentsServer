@@ -78,6 +78,8 @@ FILES = (
     "workspace_layouts.py",
     "title_generation.py",
     "codex_side_question.py",
+    "codex_voice.py",
+    "gemini_voice.py",
     "codex_side_chat_progress.py",
     "claude_side_question.py",
     "cursor_agent_client.py",

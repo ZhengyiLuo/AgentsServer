@@ -2771,6 +2771,8 @@ class CodexAppServerManager:
         sensitive_values: Sequence[str] = (),
         protected_env_keys: Sequence[str] = (),
     ) -> None:
+        self._agentsdock_voice_calls: dict[str, Any] = {}
+        self._agentsdock_voice_settings_lock = asyncio.Lock()
         self.client = CodexAppServerClient(
             codex_bin,
             cwd=cwd,

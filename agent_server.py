@@ -50404,12 +50404,17 @@ def history_timeline_message_keys(
                 # reply and every subsequent real user/assistant occurrence.
                 continue
             if (event_type == "turn_started" and event.get("backend") == BACKEND_CODEX
-                    and event.get("purpose") in ("codex_goal_resume", "codex_voice")
+                    and event.get("purpose") == "codex_voice" and event.get("imported") is not True):
+                # The spoken prompt comes from a realtime transcript. Its
+                # internal delegation is absent from imported user messages.
+                continue
+            if (event_type == "turn_started" and event.get("backend") == BACKEND_CODEX
+                    and event.get("purpose") == "codex_goal_resume"
                     and event.get("imported") is not True and event.get("prompt") in (None, "")
                     and not event.get("file_ids")
                     and event.get("provider_user_authored") is not True):
-                # Native goals and voice can start without a provider user
-                # message. An empty ownership credit would block
+                # Resuming a native goal records a lifecycle boundary, not a
+                # provider user message. An empty ownership credit would block
                 # every subsequent assistant match in this cursor window.
                 continue
             if (event.get("purpose") == "codex_goal_resume" and event.get("imported") is not True
@@ -55828,9 +55833,9 @@ async def project_codex_notification(notification: dict[str, Any]) -> None:
             return
         voice = getattr(manager, "_agentsdock_voice_calls", {}).get(thread_id)
         if voice is not None and voice.session_id == session_id:
-            subscription = voice.pending_turns.pop(incoming_turn_id, None)
-            if subscription is not None:
-                await adopt_codex_voice_turn(voice, incoming_turn_id, subscription)
+            pending = voice.pending_turns.pop(incoming_turn_id, None)
+            if pending is not None:
+                await adopt_codex_voice_turn(voice, incoming_turn_id, *pending)
         owner_session_id = session_id or quarantined_session_id
         if owner_session_id and not await codex_thread_has_local_run_owner(
             owner_session_id,
@@ -101233,7 +101238,7 @@ async def bridge_port_tunnel(
 
 
 async def adopt_codex_voice_turn(
-    call: codex_voice.VoiceCall, turn_id: str, subscription: Any,
+    call: codex_voice.VoiceCall, turn_id: str, subscription: Any, prompt: str,
 ) -> None:
     """Take ownership of a provider-started delegation, independent of call lifetime."""
     session_id, thread_id, manager = call.session_id, call.thread_id, call.manager
@@ -101277,6 +101282,7 @@ async def adopt_codex_voice_turn(
         await append_event(session_id, "turn_started", {
             "run_id": operation_id, "backend": BACKEND_CODEX, "purpose": "codex_voice",
             "provider_thread_id": thread_id, "provider_turn_id": turn_id,
+            **({"prompt": prompt, "provider_user_authored": True} if prompt else {}),
         })
     finally:
         if not handed_off:
@@ -101406,7 +101412,7 @@ async def run_codex_voice(ws: WebSocket, session_id: str, sdp: str) -> None:
     finally:
         if calls.get(thread_id) is call:
             calls.pop(thread_id)
-        for pending in call.pending_turns.values():
+        for pending, _ in call.pending_turns.values():
             pending.close()
         release_codex_interactive_control_lease(thread_id)
         await unpin_codex_app_server_thread(manager, thread_id)

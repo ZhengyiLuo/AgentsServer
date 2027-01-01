@@ -82,8 +82,8 @@ class VoiceCall:
         self.is_current = is_current
         self.sent = False
         self.closed = asyncio.Event()
-        self.handoff = False
-        self.pending_turns: dict[str, Any] = {}
+        self.handoff: str | None = None
+        self.pending_turns: dict[str, tuple[Any, str]] = {}
         self.items: dict[str, str] = {}
 
     def connected(self) -> bool:
@@ -108,14 +108,26 @@ class VoiceCall:
         if method == "thread/realtime/closed":
             self.closed.set()
         elif method == "thread/realtime/itemAdded" and kind == "handoff_request":
-            self.handoff = True
-        elif method == "turn/started" and self.handoff:
-            self.handoff = False
+            # The final transcript can arrive after turn/started. Use the
+            # spoken words only when the handoff matches a typed user segment,
+            # never its private instructions or the assistant's speech.
+            self.handoff = ""
+            requested = item.get("input_transcript")
+            segments = item.get("active_transcript")
+            if isinstance(requested, str) and isinstance(segments, list):
+                for segment in reversed(segments):
+                    if isinstance(segment, dict) and segment.get("role") == "user":
+                        text = segment.get("text")
+                        if isinstance(text, str) and text.strip() == requested.strip():
+                            self.handoff = text.strip()
+                        break
+        elif method == "turn/started" and self.handoff is not None:
+            prompt, self.handoff = self.handoff, None
             turn_id = params.get("turnId") or (params.get("turn") or {}).get("id")
             if turn_id and turn_id not in self.pending_turns:
-                self.pending_turns[turn_id] = self.manager.subscribe_turn(self.thread_id, turn_id)
+                self.pending_turns[turn_id] = self.manager.subscribe_turn(self.thread_id, turn_id), prompt
         elif method == "item/started" and kind == "userMessage":
-            self.handoff = False
+            self.handoff = None
 
     def transcript(self, method: str, params: dict) -> dict | None:
         # Saved Codex threads publish item/* AND flat transcript notifications.

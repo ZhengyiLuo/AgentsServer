@@ -181,7 +181,11 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_delegation_owns_approval_and_remains_stoppable_after_call(self):
         self.assertEqual((await self.start())["type"], "answer")
-        self.emit("thread/realtime/itemAdded", item={"type": "handoff_request", "input_transcript": "internal"})
+        self.emit("thread/realtime/itemAdded", item={
+            "type": "handoff_request", "input_transcript": "Read the fixture",
+            "active_transcript": [{"role": "assistant", "text": "internal"},
+                                  {"role": "user", "text": " Read the fixture "}],
+        })
         self.emit("turn/started", turn={"id": "voice-turn"})
         self.emit("item/completed", item={"id": "a", "type": "agentMessage", "text": "Result"}, turnId="voice-turn")
         await self.manager.wait_for_notification_handler(server.project_codex_notification, "thread")
@@ -199,10 +203,15 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(server.BUSY_SESSIONS)
         self.assertEqual([kind for _, kind, _ in self.events], ["turn_started", "assistant_text", "turn_finished"])
         self.assertNotIn("internal", repr(self.events))
+        self.assertEqual(self.events[0][2]["prompt"], "Read the fixture")
+        self.assertTrue(self.events[0][2]["provider_user_authored"])
 
     async def test_chat_stop_interrupts_only_the_delegated_turn(self):
         self.assertEqual((await self.start())["type"], "answer")
-        self.emit("thread/realtime/itemAdded", item={"type": "handoff_request"})
+        self.emit("thread/realtime/itemAdded", item={
+            "type": "handoff_request", "input_transcript": "internal",
+            "active_transcript": [{"role": "assistant", "text": "internal"}],
+        })
         self.emit("turn/started", turn={"id": "delegated"})
         await self.manager.wait_for_notification_handler(server.project_codex_notification, "thread")
 
@@ -210,6 +219,7 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((method, params), ("turn/interrupt", {"threadId": "thread", "turnId": "delegated"}))
             self.emit("turn/completed", turn={"id": "delegated", "status": "interrupted"})
 
+        self.assertNotIn("prompt", self.events[0][2])
         self.manager.request = AsyncMock(side_effect=interrupt)
         self.manager.get_thread_goal = AsyncMock(return_value=None)
         with patch.object(server, "revoke_cross_chat_capability", AsyncMock()):

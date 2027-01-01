@@ -25,8 +25,9 @@ Send `{"type":"stop"}` or disconnect to end the call. The server emits
 `closed` on normal completion or `error` with a public `message` on failure.
 Only one call can own a chat at a time. The call stays on the current thread
 while a task runs. A voice delegation that starts native work gets the usual
-approval, Stop and timeline controls. Ending the call leaves the delegated
-task running until it finishes or the user stops it separately.
+approval, Stop and timeline controls. The delegated task shows the spoken
+request when its input matches the latest user transcript. Ending the call
+leaves the delegated task running until it finishes or the user stops it separately.
 
 ## Account voice
 

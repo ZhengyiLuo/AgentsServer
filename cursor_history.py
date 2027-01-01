@@ -38,15 +38,17 @@ def native_title(value: object) -> str | None:
     return clean if clean and clean.casefold() != "new agent" else None
 
 
-def config_root(cwd: str | None = None) -> Path:
-    config = os.environ.get("CURSOR_CONFIG_DIR", "").strip()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+def config_root(cwd: str | None = None, env=None) -> Path:
+    env = os.environ if env is None else env
+    config = env.get("CURSOR_CONFIG_DIR", "").strip()
+    xdg = env.get("XDG_CONFIG_HOME", "").strip()
     root = Path(config) if config else Path(xdg) / "cursor" if xdg else Path.home() / ".cursor"
     return Path(os.path.abspath(root if root.is_absolute() else Path(cwd or os.getcwd()) / root))
 
 
-def data_root(cwd: str) -> Path:
-    data = os.environ.get("CURSOR_DATA_DIR", "").strip()
+def data_root(cwd: str, env=None) -> Path:
+    env = os.environ if env is None else env
+    data = env.get("CURSOR_DATA_DIR", "").strip()
     root = Path(data) if data else Path.home() / ".cursor"
     return Path(os.path.abspath(root if root.is_absolute() else Path(cwd) / root))
 
@@ -126,7 +128,7 @@ class LocalSession:
     transcript: Path
 
 
-def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None) -> LocalSession | None:
+def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None, env=None) -> LocalSession | None:
     provider_id = directory.name
     if not IDENTIFIER.fullmatch(provider_id) or not safe_path(directory, root):
         return None
@@ -144,7 +146,7 @@ def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None
         return None
     try:
         bucket = hashlib.md5(cwd.encode(), usedforsecurity=False).hexdigest()
-        usable = Path(cwd).is_dir() and config_root(cwd).absolute() == root.absolute()
+        usable = Path(cwd).is_dir() and config_root(cwd, env).absolute() == root.absolute()
     except (OSError, ValueError):
         return None
     if bucket != directory.parent.name:
@@ -157,7 +159,7 @@ def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None
     if not metadata or metadata["id"] != provider_id or metadata["is_subagent"]:
         return None
     # Native configuration and transcript data have independent roots.
-    data = data_root(cwd)
+    data = data_root(cwd, env)
     projects = data / "projects"
     slug = project_slug(cwd)
     if not slug:
@@ -177,15 +179,15 @@ def read_session(directory: Path, root: Path, *, expected_cwd: str | None = None
     return LocalSession(provider_id, cwd, title, timestamp, transcript)
 
 
-def find_session(provider_id: str, cwd: str) -> LocalSession | None:
+def find_session(provider_id: str, cwd: str, *, env=None) -> LocalSession | None:
     if not isinstance(provider_id, str) or not IDENTIFIER.fullmatch(provider_id) or not isinstance(cwd, str):
         return None
-    root = config_root(cwd)
+    root = config_root(cwd, env)
     try:
         bucket = hashlib.md5(cwd.encode(), usedforsecurity=False).hexdigest()
     except ValueError:
         return None
-    return read_session(root / "chats" / bucket / provider_id, root, expected_cwd=cwd)
+    return read_session(root / "chats" / bucket / provider_id, root, expected_cwd=cwd, env=env)
 
 
 def local_sessions() -> Iterator[LocalSession]:

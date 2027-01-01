@@ -364,6 +364,23 @@ time.sleep(60)
         )
         return [e for e in self._read_events() if e.get("run_id") == run_id]
 
+    async def test_named_cli_turn_uses_only_its_credential_directory(self):
+        registry = agent_server.provider_accounts.AccountStore(Path(self.tempdir.name) / "accounts")
+        named = registry.create("opencode", "second", "native")
+        self.session["provider_account_id"] = named["id"]
+        home = registry.home_for_session(self.session)
+        body = _event_script([_text_event(), _step_finish("stop")])
+        body = body.replace('os.environ["FAKE_CLI_RECORD"]', repr(self.record_path))
+        body = body.replace("Path = None", f"""assert os.environ["HOME"] == {str(home)!r}
+assert os.environ["XDG_DATA_HOME"] == {str(home / ".local/share")!r}
+assert "OPENAI_API_KEY" not in os.environ
+assert "OPENCODE_AUTH_CONTENT" not in os.environ""")
+        ambient = {"OPENAI_API_KEY": "default-fixture", "OPENCODE_AUTH_CONTENT": "default-fixture"}
+        with patch.object(agent_server, "PROVIDER_ACCOUNTS", registry), patch.dict(os.environ, ambient):
+            events = await self._run(body)
+        result = next(event for event in events if event["type"] == "turn_finished")
+        self.assertFalse(result["is_error"], events)
+
     async def test_full_turn_projects_tools_text_and_a_clean_terminal(self) -> None:
         events = await self._run(_event_script([
             _tool_event(), _step_finish("tool-calls"),

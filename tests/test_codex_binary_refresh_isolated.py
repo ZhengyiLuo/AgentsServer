@@ -96,6 +96,7 @@ class BinaryRefreshTests(unittest.IsolatedAsyncioTestCase):
             "CodexAppServerManager": Manager, "CustomCodexAppServerManager": Manager, "existing_cwd": lambda value: value,
             "codex_app_server_env": lambda *_args: {}, "codex_binary_identity": lambda: self.identity,
             "ensure_provider_manager_factory_admission": lambda **_kwargs: None,
+            "PROVIDER_ACCOUNTS": SimpleNamespace(accounts=lambda: []),
             "STORE": SimpleNamespace(sessions={}), "CODEX_PROVIDER_STORE": SimpleNamespace(
                 for_session=lambda session, **_kwargs: None, for_thread=lambda thread: None),
             "SIDE_QUESTIONS": SimpleNamespace(active_session_ids=lambda: set()),

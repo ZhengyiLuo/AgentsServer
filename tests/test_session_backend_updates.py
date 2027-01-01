@@ -49,6 +49,19 @@ class SessionBackendUpdateFenceTests(unittest.IsolatedAsyncioTestCase):
         agent_server.SESSION_TURN_TASKS = self.previous_tasks
         agent_server.SESSION_LIFECYCLE_LOCKS = self.previous_lifecycle_locks
 
+    async def test_first_turn_reservation_blocks_account_only_patch(self):
+        agent_server.BUSY_SESSIONS.add(self.session_id)
+        backend = self.session["backend"]
+        account_id = "b" * 32
+        account = {"id": account_id, "backend": backend, "mode": "native"}
+        with (patch.object(agent_server.PROVIDER_ACCOUNTS, "get", return_value=account),
+              patch.object(agent_server.STORE, "update", AsyncMock()) as update):
+            with self.assertRaises(agent_server.HTTPException) as raised:
+                await agent_server.update_session(self.session_id,
+                    agent_server.UpdateSessionRequest(provider_account_id=account_id))
+        self.assertEqual(raised.exception.status_code, 409)
+        update.assert_not_awaited()
+
     def provider_runtime_env_patch(self):
         """Isolate backend-lifecycle tests from capability serialization."""
 

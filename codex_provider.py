@@ -277,8 +277,12 @@ def reconcile_unchanged_connection(session: dict) -> bool:
 
 class ProviderStore:
     """Atomic metadata pointer plus private, endpoint-bound credential records."""
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, account_home=None, parent=None, account_id=None):
         self.root = root
+        self.account_home = account_home
+        self.parent = parent
+        self.account_id = account_id
+        self._accounts = {}
         self.lock = threading.RLock()
         self._catalogs: dict[str, dict] = {}
         self._saved_catalogs: dict[str, dict] = {}
@@ -287,11 +291,34 @@ class ProviderStore:
         self._public_selections: dict[str, dict] = {}
         self._revision_catalog_keys: dict[str, str] = {}
 
+    def scoped(self, session: dict | None):
+        account_id = (session or {}).get("provider_account_id")
+        if not account_id or account_id == "default" or self.account_id == account_id:
+            return self
+        if self.account_home is None:
+            raise HTTPException(409, "This Codex account is unavailable.")
+        home = self.account_home(session)
+        with self.lock:
+            if account_id not in self._accounts:
+                self._accounts[account_id] = ProviderStore(home / ".agentsdock-codex-provider",
+                    parent=self, account_id=account_id)
+            return self._accounts[account_id]
+
+    def forget_account(self, account_id: str):
+        with self.lock:
+            self._accounts.pop(account_id, None)
+
+    def thread_account(self, thread_id: str):
+        root = self.parent or self
+        with root.lock:
+            record = root._read("account-" + self._binding_name(thread_id))
+            return record.get("provider_account_id") if record else None
+
     def _directory(self, *, create=False):
         if self.root.is_symlink() or self.root.parent.is_symlink():
             raise HTTPException(503, "Provider credential storage is unavailable.")
         if create:
-            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.root.mkdir(mode=0o700, parents=self.parent is None, exist_ok=True)
         if self.root.exists():
             info = self.root.stat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -686,6 +713,9 @@ class ProviderStore:
     def require_thread(self, thread_id: str, selected: dict | None):
         if not thread_id:
             return
+        owner = self.thread_account(thread_id)
+        if owner is not None and owner != self.account_id:
+            raise HTTPException(409, "This conversation belongs to a different Codex account.")
         with self.lock:
             previous = self._read(self._binding_name(thread_id))
             expected = binding(selected) if selected else None
@@ -700,6 +730,12 @@ class ProviderStore:
                 raise HTTPException(409, "This conversation belongs to another Codex endpoint. Start a new Codex chat, or restore its original endpoint.")
 
     def record_thread(self, thread_id: str, selected: dict | None):
+        if self.parent is not None:
+            with self.parent.lock:
+                owner = self.thread_account(thread_id)
+                if owner is not None and owner != self.account_id:
+                    raise HTTPException(409, "This conversation belongs to a different Codex account.")
+                self.parent._atomic("account-" + self._binding_name(thread_id), {"provider_account_id": self.account_id})
         with self.lock:
             if selected:
                 self._atomic(self._binding_name(thread_id), {"binding": binding(selected),
@@ -1199,8 +1235,20 @@ async def test_connection(selected: dict, *, executable: str, environment: dict,
                 raise asyncio.CancelledError
 
 
-def create_router(*, authorize, store: ProviderStore, mutate, probe, available, discover=discover_models, session_lookup=None, native_models=None, check_credentials=None) -> APIRouter:
+def create_router(*, authorize, store: ProviderStore, mutate, probe, available, discover=discover_models, session_lookup=None, native_models=None, check_credentials=None, resolve_store=None) -> APIRouter:
     router = APIRouter()
+
+    def account_store(request, session=None):
+        account_id = request.query_params.get("provider_account_id")
+        if account_id is not None and (not re.fullmatch(r"[a-f0-9]{32}", account_id)
+                or (session is not None and session.get("provider_account_id") != account_id)):
+            raise HTTPException(409, "The selected Codex account does not match this chat.")
+        scope = session or ({"backend": "codex", "provider_account_id": account_id, "codex_provider": "custom"} if account_id else {})
+        if scope.get("provider_account_id"):
+            if not resolve_store:
+                raise HTTPException(409, "Named Codex accounts are unavailable.")
+            return resolve_store(scope)
+        return store
 
     async def body(request, *, saved=False):
         raw = bytearray()
@@ -1226,9 +1274,10 @@ def create_router(*, authorize, store: ProviderStore, mutate, probe, available, 
                     session = session_lookup(session_id) if session_lookup else None
                     if not session:
                         raise HTTPException(404, "Chat not found.")
-                    selected = await asyncio.to_thread(store.for_session, requested_session(session), include_key=True)
+                    request.state.provider_store = account_store(request, session)
+                    selected = await asyncio.to_thread(request.state.provider_store.for_session, requested_session(session), include_key=True)
                 else:
-                    selected = await asyncio.to_thread(store.selection, include_key=True, include_revision=True)
+                    selected = await asyncio.to_thread(account_store(request).selection, include_key=True, include_revision=True)
                 if selected is None:
                     raise HTTPException(409, "Save a custom endpoint before checking a model.")
                 if revision is not None and selected.get("credential_id") != revision:
@@ -1249,18 +1298,18 @@ def create_router(*, authorize, store: ProviderStore, mutate, probe, available, 
         if not available():
             raise HTTPException(503, "Custom providers require native Codex app-server transport.")
 
-    async def catalog(selected):
+    async def catalog(selected, target):
         # Custom inventories must not depend on CLI login or its native catalog.
         result = await asyncio.to_thread(discover, selected)
         if result.get("ok") is True:
-            store.cache_catalog(selected, result)
-            return {**result, **store.cached_catalog(selected)}
+            target.cache_catalog(selected, result)
+            return {**result, **target.cached_catalog(selected)}
         return result
 
     @router.get("/api/admin/codex/provider")
     async def status(request: Request):
         authorize(request)
-        configuration = await asyncio.to_thread(store.status, available=available())
+        configuration = await asyncio.to_thread(account_store(request).status, available=available())
         if check_credentials is not None:
             configuration["connection_check_available"] = True
         return JSONResponse(configuration, headers={"Cache-Control": "no-store"})
@@ -1268,14 +1317,20 @@ def create_router(*, authorize, store: ProviderStore, mutate, probe, available, 
     @router.post("/api/admin/codex/provider/test")
     async def test(request: Request):
         access(request)
+        target = account_store(request)
         selected = await body(request, saved=True)
+        target = getattr(request.state, "provider_store", target)
         try:
-            result = await probe(selected) if selected.get("model") else await catalog(selected)
+            if selected.get("model"):
+                scope = {"session": {"backend": "codex", "provider_account_id": target.account_id}} if target.account_id else {}
+                result = await probe(selected, **scope)
+            else:
+                result = await catalog(selected, target)
             if selected.get("model") and result.get("compatibility") in {"verified", "unsupported", "unverified"}:
                 evidence = {"compatibility": result["compatibility"]}
                 if isinstance(result.get("reasoning_summary_supported"), bool):
                     evidence["reasoning_summary_supported"] = result["reasoning_summary_supported"]
-                store.cache_model_capability(selected, evidence)
+                target.cache_model_capability(selected, evidence)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except HTTPException:
             raise
@@ -1291,28 +1346,32 @@ def create_router(*, authorize, store: ProviderStore, mutate, probe, available, 
             session = session_lookup(session_id) if session_lookup else None
             if not session:
                 raise HTTPException(404, "Chat not found.")
-            selected = await asyncio.to_thread(store.for_session, requested_session(session), include_key=True)
+            target = account_store(request, session)
+            selected = await asyncio.to_thread(target.for_session, requested_session(session), include_key=True)
         else:
-            selected = await asyncio.to_thread(store.selection, include_key=True, include_revision=True)
+            target = account_store(request)
+            selected = await asyncio.to_thread(target.selection, include_key=True, include_revision=True)
         if selected is None:
             raise HTTPException(409, "Save a custom endpoint before refreshing its models.")
         try:
-            return JSONResponse(await catalog(selected), headers={"Cache-Control": "no-store"})
+            return JSONResponse(await catalog(selected, target), headers={"Cache-Control": "no-store"})
         finally:
             selected.clear()
 
     @router.post("/api/admin/codex/provider/models")
     async def entered_models(request: Request):
         access(request)
+        target = account_store(request)
         selected = await body(request)
         try:
-            return JSONResponse(await catalog(selected), headers={"Cache-Control": "no-store"})
+            return JSONResponse(await catalog(selected, target), headers={"Cache-Control": "no-store"})
         finally:
             selected.clear()
 
     @router.put("/api/admin/codex/provider")
     async def save(request: Request):
         access(request)
+        target = account_store(request)
         selected = await body(request)
         try:
             if selected.pop("verify_connection", False):
@@ -1324,8 +1383,11 @@ def create_router(*, authorize, store: ProviderStore, mutate, probe, available, 
                 # Only this server-attested result may be persisted. It is not
                 # an accepted field in client-supplied provider selections.
                 selected["connection_verified"] = True
-            await mutate(selected)
-            configuration = await asyncio.to_thread(store.status)
+            if target.account_id:
+                await mutate(selected, account_id=target.account_id)
+            else:
+                await mutate(selected)
+            configuration = await asyncio.to_thread(account_store(request).status)
             if check_credentials is not None:
                 configuration["connection_check_available"] = True
             return JSONResponse(configuration, headers={"Cache-Control": "no-store"})
@@ -1340,8 +1402,12 @@ def create_router(*, authorize, store: ProviderStore, mutate, probe, available, 
     async def reset(request: Request):
         access(request)
         try:
-            await mutate(None)
-            configuration = await asyncio.to_thread(store.status)
+            target = account_store(request)
+            if target.account_id:
+                await mutate(None, account_id=target.account_id)
+            else:
+                await mutate(None)
+            configuration = await asyncio.to_thread(account_store(request).status)
             if check_credentials is not None:
                 configuration["connection_check_available"] = True
             return JSONResponse(configuration, headers={"Cache-Control": "no-store"})

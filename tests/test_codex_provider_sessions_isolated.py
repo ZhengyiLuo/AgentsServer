@@ -51,7 +51,7 @@ def make_namespace(root: Path):
     locks = {}
     registry = local_session_ownership.Registry(root)
     ns = {"Any": Any, "Literal": Literal, "BaseModel": BaseModel, "Field": Field,
-        "HISTORY_MAINTENANCE_STATE": {},
+        "HISTORY_MAINTENANCE_STATE": {}, "native_history_root": lambda session, backend: root,
         "session_unread": session_unread, "NON_JOB_AGENT_RECOVERY_PENDING": set(),
         "cancel_generated_session_title": Mock(),
         "local_session_ownership": local_session_ownership,

@@ -44,6 +44,7 @@ class RuntimeCatalogConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             "codex_auth": codex_auth, "DEFAULT_CWD": str(self.root), "existing_cwd": lambda cwd: cwd,
             "codex_app_server_env": lambda: {"CODEX_HOME": str(self.root / "native")},
             "CODEX_PROVIDER_STORE": SimpleNamespace(root=self.root / "codex"),
+            "PROVIDER_ACCOUNTS": SimpleNamespace(accounts=list),
             "PROVIDER_CONNECTION_STORE": SimpleNamespace(root=self.root / "providers"),
             "Future": Future, "ThreadPoolExecutor": ThreadPoolExecutor,
             "copy_context": copy_context,
@@ -219,9 +220,9 @@ class RuntimeCatalogConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [False, True])
         self.assertTrue(all(24 < deadline - time.monotonic() <= 25 for deadline in deadlines.values()))
         self.release.set()
-        self.assertEqual(await passive, {"forced": False})
-        self.assertEqual(await forced, {"forced": True})
-        self.assertEqual(await asyncio.gather(*joining), [{"forced": True}] * 2)
+        self.assertEqual(await passive, {"forced": False, "provider_accounts": []})
+        self.assertEqual(await forced, {"forced": True, "provider_accounts": []})
+        self.assertEqual(await asyncio.gather(*joining), [{"forced": True, "provider_accounts": []}] * 2)
 
     async def test_catalog_failure_clears_shared_task_and_next_request_retries(self):
         entered = threading.Event()
@@ -244,7 +245,7 @@ class RuntimeCatalogConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         failures = await asyncio.gather(first, second, return_exceptions=True)
         self.assertTrue(all(isinstance(value, ValueError) for value in failures))
         self.assertFalse(self.ns["RUNTIME_CATALOG_TASKS"])
-        self.assertEqual(await self.ns["runtime_catalog"](refresh=True), {"backends": {}})
+        self.assertEqual(await self.ns["runtime_catalog"](refresh=True), {"backends": {}, "provider_accounts": []})
         self.assertEqual(len(calls), 2)
 
     async def test_auth_change_replaces_stale_catalog_without_old_cleanup_removing_new(self):
@@ -374,8 +375,8 @@ class RuntimeCatalogConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         new = self.task(self.ns["runtime_catalog"](refresh=True))
         await self.started(entered[1])
         self.release.set()
-        self.assertEqual(await old, {"status": "unauthenticated"})
-        self.assertEqual(await new, {"status": "ready"})
+        self.assertEqual(await old, {"status": "unauthenticated", "provider_accounts": []})
+        self.assertEqual(await new, {"status": "ready", "provider_accounts": []})
         self.assertEqual(calls, ["unauthenticated", "ready"])
 
     def test_native_token_rotation_does_not_invalidate_shared_scope(self):

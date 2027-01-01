@@ -260,6 +260,11 @@ def cursor_profile(root: Path, original_env: dict) -> tuple[Path, dict]:
                TMPDIR=str(root), TMP=str(root), TEMP=str(root),
                NODE_COMPILE_CACHE=str(root / 'cache'), NO_OPEN_BROWSER='1')
     auth = _cursor_auth_file(Path(original_env.get('HOME') or Path.home()), original_env)
+    if original_env.get('AGENT_CLI_CREDENTIAL_STORE') == 'file':
+        # A named file-only login cannot fall back to the shared OS keychain.
+        env['AGENT_CLI_CREDENTIAL_STORE'] = 'file'
+        if not auth.exists() and not env.get('CURSOR_API_KEY'):
+            raise TitleGenerationError('Cursor account file is unavailable')
     if not env.get('CURSOR_API_KEY') and auth.exists():
         destination = _cursor_auth_file(home, env)
         destination.parent.mkdir(parents=True, exist_ok=True)

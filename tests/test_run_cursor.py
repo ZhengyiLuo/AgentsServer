@@ -330,6 +330,20 @@ print(json.dumps({"type":"result","subtype":"success","session_id":"native-mcp",
         with self.assertRaises(agent_server.ProviderToolError):
             await agent_server.provider_tool_capability_snapshot(self.session_id, run_id, **kwargs)
 
+    async def test_named_cli_turn_uses_its_file_login_home(self):
+        registry = agent_server.provider_accounts.AccountStore(Path(self.tempdir.name) / "accounts")
+        named = registry.create("cursor", "second", "native")
+        self.session["provider_account_id"] = named["id"]
+        home = registry.home_for_session(self.session)
+        script = FAKE_AGENT_CLI.replace("cwd = os.getcwd()", f"""assert os.environ["HOME"] == {str(home)!r}
+assert os.environ["AGENT_CLI_CREDENTIAL_STORE"] == "file"
+assert "CURSOR_AUTH_TOKEN" not in os.environ and "CURSOR_API_KEY" not in os.environ
+cwd = os.getcwd()""")
+        with patch.object(agent_server, "PROVIDER_ACCOUNTS", registry), patch.dict(os.environ, {"CURSOR_AUTH_TOKEN": "default-fixture"}):
+            events = await self._run_script(script)
+        result = next(event for event in events if event["type"] == "turn_finished")
+        self.assertFalse(result["is_error"], events)
+
     async def test_api_key_turn_uses_pinned_key_without_updating_native_login_status(self):
         from tests.test_cursor_api_key import INPUT
         store = agent_server.provider_connections.ConnectionStore(Path(self.tempdir.name) / "connections")

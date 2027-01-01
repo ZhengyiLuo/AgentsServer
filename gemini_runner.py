@@ -289,10 +289,12 @@ async def run(api, session_id: str, run_id: str, prompt: str, sess: dict,
         provider_id = None if standalone_provider_context else sess.get("gemini_session_id") or sess.get("session_id")
         if provider_id and sess.get("gemini_session_cwd") != cwd:
             raise GeminiConfigurationError("Resume Gemini in the original workspace; create a new chat to change its directory.")
-        connection = api.PROVIDER_CONNECTION_STORE.for_session(sess)
+        store = api.PROVIDER_CONNECTION_STORE.scoped(sess) if sess.get("provider_account_id") else api.PROVIDER_CONNECTION_STORE
+        connection = store.for_session(sess)
         if connection: private_values.append(connection["api_key"])
-        profile = api.PROVIDER_CONNECTION_STORE.root / ("gemini-runtime-" + connection["credential_id"]) if connection else None
-        env = build_environment(api.runner_env(), cwd=cwd, api_home=profile,
+        profile = store.root / ("gemini-runtime-" + connection["credential_id"]) if connection else None
+        base_env = api.other_account_env(sess, api.runner_env()) if sess.get("provider_account_id") else api.runner_env()
+        env = build_environment(base_env, cwd=cwd, api_home=profile,
             api_key=connection.get("api_key") if connection else None,
             base_url=connection.get("base_url") if connection else None,
             native_history=bool(sess.get("gemini_native_history")) and not standalone_provider_context)
@@ -422,7 +424,7 @@ async def run(api, session_id: str, run_id: str, prompt: str, sess: dict,
         stopped = result.get("stopReason") == "cancelled"
         if result.get("stopReason") not in {"end_turn", "cancelled"}:
             raise GeminiProtocolError("Gemini stopped before completing the turn (limit or refusal).")
-        if not stopped:
+        if not stopped and not sess.get("provider_account_id"):
             api.record_runtime_success("gemini")
     except asyncio.CancelledError:
         stopped = True

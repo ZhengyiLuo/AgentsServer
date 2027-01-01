@@ -79,10 +79,13 @@ import external_chat_peers
 import workspace_git
 import workspace_intelligence
 import codex_auth
+import provider_accounts
+from provider_account_runtime import account_runtime_env
 import codex_provider
 from codex_response_stream import CustomCodexAppServerManager
 import provider_connections
 import cursor_api_key
+import other_account_runtime
 import server_instances
 import local_session_ownership
 import cursor_history
@@ -423,8 +426,17 @@ SERVER_UPDATE_LOG_FILE = SERVER_ADMIN_ROOT / "server-update.log"
 SERVER_RESTART_STATUS_FILE = SERVER_ADMIN_ROOT / "server-restart.json"
 TEAM_HUB_HOST_CONTROL_STATUS_FILE = SERVER_ADMIN_ROOT / "team-hub-host.json"
 CODEX_SETTINGS_FILE = SERVER_ADMIN_ROOT / "codex-settings.json"
-CODEX_PROVIDER_STORE = codex_provider.ProviderStore(SERVER_ADMIN_ROOT / "codex-provider")
-PROVIDER_CONNECTION_STORE = provider_connections.ConnectionStore(SERVER_ADMIN_ROOT / "provider-connections")
+PROVIDER_ACCOUNTS = provider_accounts.AccountStore(SERVER_ADMIN_ROOT / "provider-accounts")
+CODEX_PROVIDER_STORE = codex_provider.ProviderStore(SERVER_ADMIN_ROOT / "codex-provider", account_home=lambda sess: PROVIDER_ACCOUNTS.home_for_session(sess))
+def provider_connection_account_home(backend, account_id):
+    if PROVIDER_ACCOUNTS.get(backend, account_id)["mode"] != "custom":
+        raise HTTPException(409, "Select a custom API account for endpoint settings.")
+    return PROVIDER_ACCOUNTS.home_for_session({"backend": backend, "provider_account_id": account_id})
+
+
+PROVIDER_CONNECTION_STORE = provider_connections.ConnectionStore(
+    SERVER_ADMIN_ROOT / "provider-connections", account_home=provider_connection_account_home)
+
 ABANDONED_FORK_THREADS_FILE = SERVER_ADMIN_ROOT / "abandoned-fork-threads.json"
 # Process-group ids of provider children this server spawned in their own
 # session (``start_new_session=True``). A SIGKILL of the server cannot reach
@@ -6299,6 +6311,7 @@ def canonical_port_tunnel_port(value: Any) -> int:
 
 
 class CreateSessionRequest(BaseModel):
+    provider_account_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     title: str | None = None
     auto_title_enabled: bool | None = None
     folder: str | None = None
@@ -6398,6 +6411,7 @@ class BulkImportSessionsRequest(BaseModel):
 
 
 class UpdateSessionRequest(BaseModel):
+    provider_account_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     gemini_connect_api: bool | None = Field(default=None, strict=True)
     title: str | None = None
     auto_title_enabled: bool | None = None
@@ -6431,6 +6445,7 @@ class UpdateSessionRequest(BaseModel):
 
 
 SESSION_LIFECYCLE_UPDATE_FIELDS = frozenset({
+    "provider_account_id",
     "cwd",
     "backend",
     "codex_provider",
@@ -7261,6 +7276,23 @@ def preview_session_runtime_update(
             status_code=400,
             detail=f"backend must be one of {sorted(VALID_BACKENDS)}",
         )
+    account_id = patch.get("provider_account_id", sess.get("provider_account_id"))
+    account_changed = account_id != sess.get("provider_account_id")
+    if account_changed:
+        if session_backend_locked(sess):
+            raise HTTPException(409, "This conversation belongs to its original provider account. Choose another account in a new chat.")
+        # Binding revisions and model defaults are private to an account.
+        sess = {**sess, "provider_account_id": account_id, "codex_provider": "default",
+                "provider_connection": "default", "model": None, "effort": None}
+        for key in ("codex_provider_binding", "codex_provider_revision", "provider_connection_revision", "_codex_provider_pending"):
+            sess.pop(key, None)
+    if account_id is not None:
+        account = PROVIDER_ACCOUNTS.get(prospective_backend, account_id)
+        field = "codex_provider" if prospective_backend == BACKEND_CODEX else "provider_connection"
+        mode = "custom" if account["mode"] == "custom" else "default"
+        if patch.get(field) not in (None, mode):
+            raise HTTPException(400, "The selected sign-in method does not match this provider account.")
+        patch = {**patch, field: mode}
     backend_changed = prospective_backend != current_backend
     if backend_changed and session_backend_locked(sess):
         raise HTTPException(
@@ -7295,7 +7327,7 @@ def preview_session_runtime_update(
         else None if backend_changed or provider_changed else sess.get("model")
     )
     previous_model = prospective_model
-    if prospective_backend == BACKEND_CODEX and prospective_provider == "default" and prospective_model:
+    if prospective_backend == BACKEND_CODEX and prospective_provider == "default" and prospective_model and account_id is None:
         prospective_model = codex_available_model(str(prospective_model))
     prospective_effort = (
         patch.get("effort")
@@ -7311,7 +7343,7 @@ def preview_session_runtime_update(
         )
     normalized_effort = (
         normalize_runtime_effort(prospective_backend, prospective_effort, strict="effort" in patch)
-        if prospective_provider == "custom" else
+        if prospective_provider == "custom" or account_id is not None else
         normalize_runtime_effort_for_model(
             prospective_backend, prospective_model, prospective_effort, strict="effort" in patch,
         )
@@ -7336,10 +7368,10 @@ def preview_session_runtime_update(
     if prospective_provider == "custom" and {"backend", "codex_provider", "model", "effort"}.intersection(patch):
         if CODEX_TRANSPORT == CODEX_TRANSPORT_EXEC:
             raise HTTPException(409, "Custom endpoints require native Codex app-server transport.")
-        selected = CODEX_PROVIDER_STORE.for_session(preview)
+        selected = CODEX_PROVIDER_STORE.scoped(preview).for_session(preview)
         preview["model"] = selected.get("model")
         preview["effort"] = codex_provider.runtime_effort(
-            selected, CODEX_PROVIDER_STORE.cached_catalog(selected), normalized_effort,
+            selected, CODEX_PROVIDER_STORE.scoped(preview).cached_catalog(selected), normalized_effort,
         ) or None
         preview["codex_provider_binding"] = codex_provider.binding(selected)
         preview["codex_provider_revision"] = selected["credential_id"]
@@ -7444,8 +7476,8 @@ def opencode_provider_execution_key(
     sess: dict[str, Any],
     *,
     cwd: str | None = None,
-) -> tuple[str] | None:
-    """Identify the one OpenCode history row that may execute at a time."""
+) -> tuple[str, ...] | None:
+    """Identify one OpenCode history row within its account’s database."""
 
     if str(sess.get("backend") or DEFAULT_BACKEND).strip().lower() != BACKEND_OPENCODE:
         return None
@@ -7456,7 +7488,7 @@ def opencode_provider_execution_key(
     # database, not workspace-local identifiers. The existing resume binding
     # still rejects a wrong-cwd launch; this key prevents two wrappers that
     # claim different cwds from racing the same provider row before that point.
-    return (provider_id,)
+    return (sess["provider_account_id"], provider_id) if sess.get("provider_account_id") else (provider_id,)
 
 
 def effective_provider_jobs_access(sess: dict[str, Any] | None) -> str:
@@ -10750,7 +10782,11 @@ class SessionStore:
         if backend not in VALID_BACKENDS:
             raise HTTPException(status_code=400, detail=f"backend must be one of {sorted(VALID_BACKENDS)}")
         validate_session_subagent_limit({"backend": backend}, req.subagent_limit)
-        runtime_source = {"backend": backend}
+        inherited = self.sessions.get(parent_id) if initializing_fork and parent_id else runtime_defaults
+        account_id = (inherited or {}).get("provider_account_id") if inherited is not None else req.provider_account_id
+        if req.provider_account_id is not None and req.provider_account_id != account_id:
+            raise HTTPException(409, "A fork keeps the provider account that owns its history.")
+        runtime_source = {"backend": backend, "provider_account_id": account_id}
         if runtime_defaults is not None:
             runtime_source.update({name: runtime_defaults.get(name) for name in (
                 "codex_provider", "codex_provider_binding", "codex_provider_revision",
@@ -10776,7 +10812,12 @@ class SessionStore:
                 from gemini_import import initial_history
                 from gemini_acp_client import GeminiProtocolError
                 try:
-                    await asyncio.to_thread(initial_history, sys.modules[__name__], runner_env(),
+                    history_env = runner_env()
+                    if account_id is not None:
+                        from gemini_runtime import history_environment
+                        store = PROVIDER_CONNECTION_STORE.scoped(runtime)
+                        history_env = history_environment(other_account_env(runtime, history_env), runtime, store.for_session(runtime), store.root)
+                    await asyncio.to_thread(initial_history, sys.modules[__name__], history_env,
                         req.provider_session_id or req.session_id or "", str(Path(session_cwd).expanduser().resolve()))
                 except (GeminiProtocolError, OSError, ValueError):
                     raise HTTPException(400, "Gemini history does not uniquely match this session ID and workspace.") from None
@@ -10827,7 +10868,7 @@ class SessionStore:
         # currently active provider identity.
         ensure_codex_thread_not_pending_fork_cleanup(codex_thread_id)
         if backend == BACKEND_CODEX:
-            CODEX_PROVIDER_STORE.require_thread(codex_thread_id, CODEX_PROVIDER_STORE.for_session(runtime))
+            CODEX_PROVIDER_STORE.scoped(runtime).require_thread(codex_thread_id, CODEX_PROVIDER_STORE.scoped(runtime).for_session(runtime))
         resume_placeholder = f"Resumed {backend.title()} {str(active_provider_id)[:8]}"
         # Older clients explicitly send this generated resume label. Recognize
         # it only at creation; PATCH renames (even identical wording) stay manual.
@@ -10845,8 +10886,7 @@ class SessionStore:
             try:
                 provider_title = await asyncio.wait_for(asyncio.to_thread(
                     read_native_session_title,
-                    {"backend": backend, "session_id": active_provider_id,
-                     "cwd": req.cwd or DEFAULT_CWD},
+                    {**runtime, "session_id": active_provider_id, "cwd": session_cwd},
                 ), timeout=1.0)
             except Exception as exc:
                 # A missing/busy/changed native store must not prevent resume.
@@ -10874,6 +10914,7 @@ class SessionStore:
             "folder": req.folder or "General",
             "cwd": session_cwd,
             "backend": backend,
+            **({"provider_account_id": account_id} if account_id is not None else {}),
             "codex_provider": runtime["codex_provider"],
             "codex_provider_binding": runtime.get("codex_provider_binding"),
             "codex_provider_revision": runtime.get("codex_provider_revision"),
@@ -10887,7 +10928,7 @@ class SessionStore:
             "codex_thread_id": codex_thread_id,
             "cursor_session_id": cursor_session_id,
             "gemini_session_id": provider_id if backend == BACKEND_GEMINI else None,
-            "gemini_native_history": bool(backend == BACKEND_GEMINI and provider_id),
+            "gemini_native_history": bool(backend == BACKEND_GEMINI and provider_id and account_id is None),
             "gemini_session_cwd": session_cwd if backend == BACKEND_GEMINI and provider_id else None,
             "opencode_session_id": opencode_session_id,
             "opencode_session_cwd": (
@@ -10967,6 +11008,8 @@ class SessionStore:
         sess["sort_order"] = self.top_order_for_section(session_section_key(sess))
         try:
             async with self._lock:
+                if account_id is not None:
+                    PROVIDER_ACCOUNTS.get(backend, account_id)
                 self.sessions[sid] = sess
                 await self.save()
             await append_event(sid, "session_created", {"session": public_session(sess)})
@@ -11007,7 +11050,7 @@ class SessionStore:
                 raise HTTPException(status_code=404, detail="session not found")
             if "subagent_limit" in patch:
                 validate_session_subagent_limit({**sess, "backend": patch.get("backend") or sess.get("backend")}, patch["subagent_limit"])
-            previous_provider_runtime = dict(sess) if {"codex_provider", "provider_connection", "subagent_limit", "model", "effort"}.intersection(patch) or sess.get("_codex_provider_pending") else None
+            previous_provider_runtime = dict(sess) if {"provider_account_id", "codex_provider", "provider_connection", "subagent_limit", "model", "effort"}.intersection(patch) or sess.get("_codex_provider_pending") else None
             previous_title_runtime = title_runtime_key(sess)
             missing_policy = object()
             previous_provider_jobs_access = sess.get(
@@ -11020,7 +11063,8 @@ class SessionStore:
                 runtime_preview.get("backend") or DEFAULT_BACKEND
             ).lower()
             backend_changed = prospective_backend != current_backend
-            provider_changed = runtime_preview["codex_provider"] != codex_provider.session_choice(sess.get("codex_provider"))
+            account_changed = sess.get("provider_account_id") != runtime_preview.get("provider_account_id")
+            provider_changed = account_changed or runtime_preview["codex_provider"] != codex_provider.session_choice(sess.get("codex_provider"))
             provider_changed = provider_changed or runtime_preview["provider_connection"] != (sess.get("provider_connection") or "default")
             previous_opencode_permission_mode = (
                 effective_opencode_permission_mode(sess)
@@ -11086,11 +11130,13 @@ class SessionStore:
                     if "effort" not in patch:
                         sess["effort"] = None
                     await append_event(sid, "backend_changed", {"old": old, "new": backend})
-            if "codex_provider" in patch or backend_changed:
+            if account_changed:
+                sess["provider_account_id"] = runtime_preview.get("provider_account_id")
+            if "codex_provider" in patch or backend_changed or account_changed:
                 sess["codex_provider"] = runtime_preview["codex_provider"]
                 sess["codex_provider_binding"] = runtime_preview.get("codex_provider_binding")
                 sess["codex_provider_revision"] = runtime_preview.get("codex_provider_revision")
-            if "provider_connection" in patch or backend_changed:
+            if "provider_connection" in patch or backend_changed or account_changed:
                 sess["provider_connection"] = runtime_preview["provider_connection"]
                 sess["provider_connection_revision"] = runtime_preview.get("provider_connection_revision")
             if provider_changed:
@@ -11224,7 +11270,7 @@ class SessionStore:
             new_section = session_section_key(sess)
             if new_section != old_section:
                 sess["sort_order"] = self.top_order_for_section(new_section, excluding_id=sid)
-            if (previous_provider_runtime is not None and current_backend == BACKEND_CODEX
+            if (previous_provider_runtime is not None and not account_changed and current_backend == BACKEND_CODEX
                     and prospective_backend == BACKEND_CODEX
                     and ("codex_provider" in patch or previous_provider_runtime.get("_codex_provider_pending"))):
                 desired = codex_provider.runtime_selection(runtime_preview)
@@ -14446,6 +14492,7 @@ CODEX_BINARY_CHECKED_AT = 0.0
 CODEX_BINARY_PROBE_LOCK = asyncio.Lock()
 CODEX_LOGIN_PROBE_LOCK = asyncio.Lock()
 CODEX_LOGIN_REVISION: codex_auth.LoginRevision | None = None
+CODEX_ACCOUNT_LOGIN_REVISIONS: dict[str, codex_auth.LoginRevision | None] = {}
 CODEX_MANAGER_DRAIN_TASK: asyncio.Task[Any] | None = None
 CODEX_MANAGER_DRAIN_REQUESTED = False
 CODEX_MANAGER_CLOSING = False
@@ -14518,8 +14565,8 @@ CODEX_COMPACTION_WARN_COUNT = codex_hygiene_int_setting(
     "CODEX_COMPACTION_WARN_COUNT", 100
 )
 CODEX_ROTATED_THREAD_HISTORY_LIMIT = 32
-CODEX_ROLLOUT_PATH_CACHE: dict[str, Path] = {}
-CODEX_ROLLOUT_PATH_MISSES: dict[str, float] = {}
+CODEX_ROLLOUT_PATH_CACHE: dict[str | tuple[str, str], Path] = {}
+CODEX_ROLLOUT_PATH_MISSES: dict[str | tuple[str, str], float] = {}
 CODEX_ROLLOUT_MISS_TTL_SECONDS = 30.0
 CODEX_ROLLOUT_HEAD_BYTES = 64 * 1024
 CODEX_HYGIENE_TASKS: dict[str, set[asyncio.Task[Any]]] = {}
@@ -34203,10 +34250,10 @@ def prepare_codex_native_history_repair(session_id: str) -> bool | None:
         return
     if CODEX_NATIVE_HISTORY_REPAIR_CACHE.is_prepared(session_id, provider_id):
         return
-    source = Path(cursor["source_path"]) if cursor else find_codex_history(provider_id)
+    source = Path(cursor["source_path"]) if cursor else find_codex_history(provider_id, native_history_root(session, "codex"))
     try:
         changed = CODEX_NATIVE_HISTORY_REPAIR_CACHE.prepare(
-            session_id, provider_id, events_path(session_id), source, CODEX_SESSIONS_ROOT,
+            session_id, provider_id, events_path(session_id), source, native_history_root(session, "codex"),
             lambda event: codex_history_event_item(event, expected_session_id=session_id),
         )
     except CodexNativeHistoryProofUnavailable as exc:
@@ -34237,7 +34284,7 @@ def prepare_codex_goal_history_repair(session_id: str) -> None:
     if CODEX_GOAL_HISTORY_REPAIR_CACHE.is_prepared(session_id, provider_id):
         return
     cursor = normalized_history_sync_cursor(session)
-    source_path = Path(cursor["source_path"]) if cursor is not None else find_codex_history(provider_id)
+    source_path = Path(cursor["source_path"]) if cursor is not None else find_codex_history(provider_id, native_history_root(session, "codex"))
 
     def normalize_legacy_user(source_event: dict[str, Any]) -> str | None:
         record = codex_history_user_record(source_event)
@@ -34260,7 +34307,7 @@ def prepare_codex_goal_history_repair(session_id: str) -> None:
 
     changed = CODEX_GOAL_HISTORY_REPAIR_CACHE.prepare(
         session_id, provider_id, events_path(session_id), source_path,
-        CODEX_SESSIONS_ROOT, normalize_legacy_user, classify_user,
+        native_history_root(session, "codex"), normalize_legacy_user, classify_user,
     )
     if changed and CODEX_GOAL_HISTORY_REPAIR_CACHE.signature(session_id):
         # A background FTS scan may predate this requested source proof. Its
@@ -34313,14 +34360,14 @@ def prepare_claude_history_metadata_repair(
         # Page-local proof must not change the global index signature: learning
         # about an older import is not a reason to rebuild the entire transcript.
         return CLAUDE_METADATA_REPAIR_CACHE.prepare_window(
-            session_id, provider_id, events_path(session_id), CLAUDE_PROJECTS_ROOT,
+            session_id, provider_id, events_path(session_id), native_history_root(session, "claude"),
             normalize_legacy_user, event_window_end=event_window_end,
             normalize_full_user=normalize_full_user,
             normalize_assistant=clean_assistant_text,
         )
 
     changed = CLAUDE_METADATA_REPAIR_CACHE.prepare(
-        session_id, provider_id, events_path(session_id), CLAUDE_PROJECTS_ROOT,
+        session_id, provider_id, events_path(session_id), native_history_root(session, "claude"),
         normalize_legacy_user,
         normalize_full_user=normalize_full_user,
         normalize_assistant=clean_assistant_text,
@@ -38300,7 +38347,7 @@ def parse_claude_digest_output(stdout: str) -> str:
     return clean_assistant_text(final_text or "\n\n".join(text_parts).strip())
 
 
-async def run_claude_handoff_summarizer(prompt: str, *, model: str | None, effort: str | None) -> str:
+async def run_claude_handoff_summarizer(prompt: str, *, model: str | None, effort: str | None, session=None) -> str:
     cmd = [
         CLAUDE_BIN, "-p",
         "--output-format", "stream-json",
@@ -38316,7 +38363,7 @@ async def run_claude_handoff_summarizer(prompt: str, *, model: str | None, effor
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=existing_cwd(DEFAULT_CWD),
-        env=runner_env(),
+        env=native_account_env(session, runner_env()) if session else runner_env(),
         limit=PROCESS_STREAM_LIMIT,
     )
     try:
@@ -38363,7 +38410,7 @@ def codex_goals_cli_args() -> list[str]:
     return [] if CODEX_GOALS_ENABLED else ["--disable", "goals"]
 
 
-async def run_codex_handoff_summarizer(prompt: str, *, model: str | None, effort: str | None) -> str:
+async def run_codex_handoff_summarizer(prompt: str, *, model: str | None, effort: str | None, session=None) -> str:
     cmd = [
         CODEX_BIN,
         "exec",
@@ -38371,7 +38418,8 @@ async def run_codex_handoff_summarizer(prompt: str, *, model: str | None, effort
         "--json",
         "--skip-git-repo-check",
     ]
-    configured_model, _configured_effort, configured_service_tier = codex_user_config_defaults()
+    configured_model, _configured_effort, configured_service_tier = (codex_user_config_defaults(native_history_root(session, "codex").parent / "config.toml")
+        if session else codex_user_config_defaults())
     effective_model = str(model or configured_model or CODEX_DEFAULT_MODEL).strip()
     effective_service_tier = configured_service_tier or codex_default_service_tier(effective_model)
     if model:
@@ -38382,7 +38430,7 @@ async def run_codex_handoff_summarizer(prompt: str, *, model: str | None, effort
     if effective_service_tier:
         cmd.extend(["-c", f"service_tier={effective_service_tier}"])
     cmd.extend(["-c", "model_reasoning_summary=none", prompt])
-    env = runner_env()
+    env = native_account_env(session, runner_env()) if session else runner_env()
     codex_dir = os.path.dirname(os.path.abspath(CODEX_BIN))
     if codex_dir and codex_dir not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = codex_dir + os.pathsep + env.get("PATH", "")
@@ -38444,11 +38492,18 @@ async def build_handoff_digest(
         user_prompt=user_prompt,
         target_session_id=target_session_id,
     )
+    scope = {}
+    source_session = STORE.sessions.get(session_id) or {}
+    if source_session.get("provider_account_id"):
+        if (source_session.get("backend") != backend or source_session.get("codex_provider") == "custom"
+                or source_session.get("provider_connection") == "custom"):
+            raise HTTPException(409, "This digest requires a native summarizer on the source account.")
+        scope["session"] = source_session
     try:
         if backend == BACKEND_CODEX:
-            digest = await run_codex_handoff_summarizer(prompt, model=model, effort=effort)
+            digest = await run_codex_handoff_summarizer(prompt, model=model, effort=effort, **scope)
         else:
-            digest = await run_claude_handoff_summarizer(prompt, model=model, effort=effort)
+            digest = await run_claude_handoff_summarizer(prompt, model=model, effort=effort, **scope)
     except Exception as exc:
         logger.warning("handoff digest LLM failed session=%s backend=%s model=%s: %s", session_id, backend, model, exc)
         raise HTTPException(status_code=502, detail=f"LLM digest failed: {exc}") from exc
@@ -46988,23 +47043,24 @@ def path_if_jsonl(value: str, root: Path) -> Path | None:
     return contained_jsonl_path(Path(raw), root)
 
 
-def find_claude_history(provider_id: str) -> Path | None:
-    candidates = claude_history_candidates(provider_id)
+def find_claude_history(provider_id: str, root: Path | None = None) -> Path | None:
+    candidates = claude_history_candidates(provider_id, root)
     return candidates[0] if candidates else None
 
 
-def claude_history_candidates(provider_id: str) -> list[Path]:
-    direct = path_if_jsonl(provider_id, CLAUDE_PROJECTS_ROOT)
+def claude_history_candidates(provider_id: str, root: Path | None = None) -> list[Path]:
+    root = root or CLAUDE_PROJECTS_ROOT
+    direct = path_if_jsonl(provider_id, root)
     if direct:
         return [direct]
     clean_provider_id = provider_session_identifier(provider_id)
     if clean_provider_id is None:
         return []
-    if not CLAUDE_PROJECTS_ROOT.exists():
+    if not root.exists():
         return []
     matches = [
         path
-        for path in bounded_jsonl_paths(CLAUDE_PROJECTS_ROOT)
+        for path in bounded_jsonl_paths(root)
         if path.stem == clean_provider_id
     ]
 
@@ -47122,15 +47178,15 @@ def claude_transcript_preview(path: Path) -> str | None:
     return None
 
 
-def claude_project_dir_for_cwd(cwd: str) -> Path:
+def claude_project_dir_for_cwd(cwd: str, root: Path | None = None) -> Path:
     # Historical fast path. Current Claude versions apply additional private
     # sanitization, so resume also validates UUID candidates by transcript cwd.
     project_name = str(Path(cwd).expanduser()).replace("/", "-")
-    return CLAUDE_PROJECTS_ROOT / project_name
+    return (root or CLAUDE_PROJECTS_ROOT) / project_name
 
 
-def claude_resume_file_for_cwd(provider_id: str, cwd: str) -> Path:
-    return claude_project_dir_for_cwd(cwd) / f"{provider_id}.jsonl"
+def claude_resume_file_for_cwd(provider_id: str, cwd: str, root: Path | None = None) -> Path:
+    return claude_project_dir_for_cwd(cwd, root) / f"{provider_id}.jsonl"
 
 
 def claude_provider_id_for_session(sess: dict[str, Any]) -> str | None:
@@ -47152,11 +47208,11 @@ def resolve_claude_resume_provider(sess: dict[str, Any], cwd: str) -> tuple[str 
     if saved_cwd and str(Path(saved_cwd).expanduser()) != str(Path(cwd).expanduser()):
         return None, f"Claude resume skipped: provider session {provider_id} was created in {saved_cwd}, not {cwd}."
 
-    expected = claude_resume_file_for_cwd(provider_id, cwd)
+    expected = claude_resume_file_for_cwd(provider_id, cwd, native_history_root(sess, "claude"))
     if expected.exists():
         return provider_id, None
 
-    candidates = claude_history_candidates(provider_id)
+    candidates = claude_history_candidates(provider_id, native_history_root(sess, "claude"))
     if any(claude_transcript_matches_cwd(candidate, cwd) for candidate in candidates):
         return provider_id, None
     if candidates:
@@ -47244,14 +47300,14 @@ def validated_claude_fork_provider_id(
     return requested_provider_id
 
 
-def find_codex_history(provider_id: str) -> Path | None:
-    direct = path_if_jsonl(provider_id, CODEX_SESSIONS_ROOT)
+def find_codex_history(provider_id: str, root: Path | None = None) -> Path | None:
+    direct = path_if_jsonl(provider_id, root or CODEX_SESSIONS_ROOT)
     if direct:
         return direct
     clean_provider_id = provider_session_identifier(provider_id)
     if clean_provider_id is None:
         return None
-    return codex_rollout_path(clean_provider_id)
+    return codex_rollout_path(clean_provider_id, root)
 
 
 def codex_compaction_count(sess: dict[str, Any]) -> int:
@@ -47289,7 +47345,7 @@ def codex_rollout_head_matches(path: Path, thread_id: str) -> bool:
     return not head_id or head_id == thread_id
 
 
-def codex_rollout_path(thread_id: str) -> Path | None:
+def codex_rollout_path(thread_id: str, root: Path | None = None) -> Path | None:
     """Locate ``rollout-*-<thread_id>.jsonl`` under CODEX_SESSIONS_ROOT.
 
     Blocking filesystem work; call from a worker thread. Hits are cached per
@@ -47301,23 +47357,25 @@ def codex_rollout_path(thread_id: str) -> Path | None:
     clean_id = provider_session_identifier(thread_id)
     if clean_id is None:
         return None
-    cached = CODEX_ROLLOUT_PATH_CACHE.get(clean_id)
+    root = root or CODEX_SESSIONS_ROOT
+    key = clean_id if root == CODEX_SESSIONS_ROOT else (str(root), clean_id)
+    cached = CODEX_ROLLOUT_PATH_CACHE.get(key)
     if cached is not None:
-        if contained_jsonl_path(cached, CODEX_SESSIONS_ROOT) is not None and codex_transcript_meta(cached)[0] == clean_id:
+        if contained_jsonl_path(cached, root) is not None and codex_transcript_meta(cached)[0] == clean_id:
             return cached
-        CODEX_ROLLOUT_PATH_CACHE.pop(clean_id, None)
-    missed_at = CODEX_ROLLOUT_PATH_MISSES.get(clean_id)
+        CODEX_ROLLOUT_PATH_CACHE.pop(key, None)
+    missed_at = CODEX_ROLLOUT_PATH_MISSES.get(key)
     now = time.monotonic()
     if missed_at is not None and now - missed_at < CODEX_ROLLOUT_MISS_TTL_SECONDS:
         return None
-    if not CODEX_SESSIONS_ROOT.exists():
-        CODEX_ROLLOUT_PATH_MISSES[clean_id] = now
+    if not root.exists():
+        CODEX_ROLLOUT_PATH_MISSES[key] = now
         return None
     suffix = f"-{clean_id}.jsonl"
     selected: Path | None = None
     selected_mtime = -1.0
     legacy_paths: list[Path] = []
-    for path in bounded_jsonl_paths(CODEX_SESSIONS_ROOT):
+    for path in bounded_jsonl_paths(root):
         name = path.name
         if not (name.startswith("rollout-") and name.endswith(suffix)):
             legacy_paths.append(path)
@@ -47340,7 +47398,7 @@ def codex_rollout_path(thread_id: str) -> Path | None:
                 if mtime > selected_mtime:
                     selected, selected_mtime = path, mtime
     if selected is None:
-        CODEX_ROLLOUT_PATH_MISSES[clean_id] = now
+        CODEX_ROLLOUT_PATH_MISSES[key] = now
         if len(CODEX_ROLLOUT_PATH_MISSES) > 1024:
             stale = [
                 key
@@ -47350,15 +47408,15 @@ def codex_rollout_path(thread_id: str) -> Path | None:
             for key in stale:
                 CODEX_ROLLOUT_PATH_MISSES.pop(key, None)
         return None
-    CODEX_ROLLOUT_PATH_MISSES.pop(clean_id, None)
-    CODEX_ROLLOUT_PATH_CACHE[clean_id] = selected
+    CODEX_ROLLOUT_PATH_MISSES.pop(key, None)
+    CODEX_ROLLOUT_PATH_CACHE[key] = selected
     return selected
 
 
-def codex_rollout_stats(thread_id: str) -> dict[str, Any]:
+def codex_rollout_stats(thread_id: str, root: Path | None = None) -> dict[str, Any]:
     """Blocking helper: rollout path, size, and mtime for one thread."""
 
-    path = codex_rollout_path(thread_id)
+    path = codex_rollout_path(thread_id, root)
     if path is None:
         return {"rollout_path": None, "rollout_bytes": None, "rollout_mtime": None}
     try:
@@ -47383,7 +47441,7 @@ async def codex_thread_hygiene(session: dict[str, Any]) -> dict[str, Any]:
     }
     if thread_id and str(session.get("backend") or DEFAULT_BACKEND) == BACKEND_CODEX:
         try:
-            stats = await asyncio.to_thread(codex_rollout_stats, thread_id)
+            stats = await asyncio.to_thread(codex_rollout_stats, thread_id, native_history_root(session, "codex"))
         except Exception as exc:
             logger.debug(
                 "codex rollout stats unavailable thread=%s: %s",
@@ -48605,7 +48663,7 @@ def claude_transcript_title(path: Path, provider_id: str) -> str | None:
     return custom_title or ai_title
 
 
-def cursor_native_session_title(provider_id: str, cwd: Any) -> str | None:
+def cursor_native_session_title(provider_id: str, cwd: Any, *, env=None) -> str | None:
     """Read only Cursor CLI's small metadata row, not its conversation blobs.
 
     Verified against CLI 2026.09.18: config/chats/md5(absolute cwd)/id/store.db,
@@ -48619,8 +48677,9 @@ def cursor_native_session_title(provider_id: str, cwd: Any) -> str | None:
     cwd = normalized_local_session_cwd(cwd)
     if not provider_id or not cwd:
         return None
-    config = os.environ.get("CURSOR_CONFIG_DIR", "").strip()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    env = os.environ if env is None else env
+    config = env.get("CURSOR_CONFIG_DIR", "").strip()
+    xdg = env.get("XDG_CONFIG_HOME", "").strip()
     config_root = Path(config) if config else Path(xdg) / "cursor" if xdg else Path.home() / ".cursor"
     if not config_root.is_absolute():
         config_root = Path(cwd) / config_root
@@ -48669,18 +48728,22 @@ def read_native_session_title(sess: dict[str, Any]) -> str | None:
     if not provider_id:
         return None
     if backend == BACKEND_CLAUDE:
-        candidates = claude_history_candidates(provider_id)
+        candidates = claude_history_candidates(provider_id, native_history_root(sess, "claude"))
         if len(candidates) != 1:
             return None
         return claude_transcript_title(candidates[0], provider_id)
     if backend == BACKEND_CODEX:
-        return native_session_title(codex_session_index_thread_names().get(provider_id))
+        index = native_history_root(sess, "codex").parent / "session_index.jsonl" if sess.get("provider_account_id") else None
+        return native_session_title(codex_session_index_thread_names(index).get(provider_id))
     if backend == BACKEND_CURSOR:
+        if sess.get("provider_account_id"):
+            return cursor_native_session_title(provider_id, sess.get("cwd"), env=other_account_env(sess, {}))
         return cursor_native_session_title(provider_id, sess.get("cwd"))
     if backend == BACKEND_GEMINI:
         from gemini_history import native_snapshot
         from gemini_runtime import history_environment
-        env = history_environment(runner_env(), sess, PROVIDER_CONNECTION_STORE.for_session(sess), PROVIDER_CONNECTION_STORE.root)
+        store = PROVIDER_CONNECTION_STORE.scoped(sess) if sess.get("provider_account_id") else PROVIDER_CONNECTION_STORE
+        env = history_environment(runner_env(), sess, store.for_session(sess), store.root)
         record = native_snapshot(env, str(sess.get("cwd") or ""), provider_id)
         return native_session_title(record.get("summary"))
     if backend == "opencode":
@@ -48689,6 +48752,8 @@ def read_native_session_title(sess: dict[str, Any]) -> str | None:
         data_root = Path(
             os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
         )
+        if sess.get("provider_account_id"):
+            data_root = Path(other_account_env(sess, {})["XDG_DATA_HOME"])
         database = data_root / "opencode" / "opencode.db"
         if not database.is_file() or database.is_symlink():
             return None
@@ -48760,7 +48825,7 @@ def title_runtime_key(sess: dict[str, Any]) -> tuple:
     return (sess.get("backend") or DEFAULT_BACKEND, session_provider_id(sess),
             sess.get("model"), codex_provider.session_choice(sess.get("codex_provider")),
             sess.get("codex_provider_revision"), sess.get("provider_connection") or "default",
-            sess.get("provider_connection_revision"))
+            sess.get("provider_connection_revision"), sess.get("provider_account_id"))
 
 
 def generated_title_eligible(sess: dict[str, Any], *, allow_attempted: bool = False) -> bool:
@@ -48819,11 +48884,12 @@ async def generate_session_title(session_id: str, snapshot: dict, reply: str) ->
         # optional requests must not start a new provider after that fence.
         if SERVER_SHUTTING_DOWN or managed_server_update_scheduled_job_blocker():
             return
-        options = {"model": snapshot.get("model"), "env": runner_env()}
+        options = {"model": snapshot.get("model"), "env": native_account_env(snapshot, runner_env())}
         if snapshot["backend"] == BACKEND_CODEX:
+            store = CODEX_PROVIDER_STORE.scoped(snapshot) if snapshot.get("provider_account_id") else CODEX_PROVIDER_STORE
             options["model"] = codex_runtime_settings(snapshot)[0]
             options["executable"] = CODEX_BIN
-            options["provider_selection"] = CODEX_PROVIDER_STORE.for_session(snapshot, include_key=True)
+            options["provider_selection"] = store.for_session(snapshot, include_key=True)
         elif snapshot["backend"] == BACKEND_GEMINI:
             from gemini_api import default_model
             from gemini_history import native_snapshot
@@ -48831,7 +48897,8 @@ async def generate_session_title(session_id: str, snapshot: dict, reply: str) ->
             model = default_model(connection)
             if model == "auto":
                 from gemini_runtime import history_environment
-                env = history_environment(runner_env(), snapshot, connection, PROVIDER_CONNECTION_STORE.root)
+                store = PROVIDER_CONNECTION_STORE.scoped(snapshot) if snapshot.get("provider_account_id") else PROVIDER_CONNECTION_STORE
+                env = history_environment(runner_env(), snapshot, connection, store.root)
                 native = await asyncio.wait_for(asyncio.to_thread(native_snapshot, env,
                     str(snapshot.get("cwd") or ""), session_provider_id(snapshot)), timeout=1.0)
                 model = next((row.get("model") for row in reversed(native["messages"])
@@ -48846,6 +48913,8 @@ async def generate_session_title(session_id: str, snapshot: dict, reply: str) ->
                 return
             options = {"model": model, "provider_selection": connection}
         else:
+            if snapshot.get("provider_account_id"):
+                options["env"] = other_account_env(snapshot, options["env"])
             options["executable"] = resolve_cursor_executable()
             if not options["executable"]:
                 return
@@ -49062,7 +49131,7 @@ def codex_transcript_preview(path: Path) -> str | None:
     return None
 
 
-def codex_session_index_thread_names() -> dict[str, str]:
+def codex_session_index_thread_names(path: Path | None = None) -> dict[str, str]:
     """Best-effort id -> human title map. Not authoritative: many real Codex
 
     sessions (including every ``codex exec`` run) never get an entry here, so
@@ -49070,12 +49139,13 @@ def codex_session_index_thread_names() -> dict[str, str]:
     a session — that comes from scanning the transcripts themselves.
     """
     names: dict[str, str] = {}
-    if not CODEX_SESSION_INDEX_PATH.exists():
+    path = path or CODEX_SESSION_INDEX_PATH
+    if not path.exists():
         return names
     with suppress(OSError):
-        if CODEX_SESSION_INDEX_PATH.stat().st_size > MAX_CODEX_SESSION_INDEX_BYTES:
+        if path.stat().st_size > MAX_CODEX_SESSION_INDEX_BYTES:
             return names
-        with CODEX_SESSION_INDEX_PATH.open("rb") as stream:
+        with path.open("rb") as stream:
             for _index in range(MAX_CODEX_SESSION_INDEX_LINES):
                 raw_line = stream.readline(MAX_LOCAL_TRANSCRIPT_LINE_BYTES + 1)
                 if not raw_line:
@@ -49219,8 +49289,8 @@ def cursor_history_event_item(event: dict[str, Any], *, for_preview: bool = Fals
     return normalized_history_item(role, "\n".join(parts), allow_user_boilerplate=True)
 
 
-def cursor_initial_history(provider_id: str, cwd: str, limit: int | None = None) -> tuple[Path | None, list[dict[str, Any]]]:
-    session = cursor_history.find_session(provider_id, cwd)
+def cursor_initial_history(provider_id: str, cwd: str, limit: int | None = None, *, env=None) -> tuple[Path | None, list[dict[str, Any]]]:
+    session = cursor_history.find_session(provider_id, cwd, env=env)
     if session is None:
         return None, []
     snapshot, _continued = provider_history_source_snapshot(session.transcript, None)
@@ -49397,15 +49467,16 @@ def provider_history_path(sess: dict[str, Any]) -> Path | None:
     if not provider_id:
         return None
     if backend == BACKEND_CLAUDE:
-        return find_claude_history(provider_id)
+        return find_claude_history(provider_id, native_history_root(sess, "claude"))
     if backend == BACKEND_CODEX:
         cursor = normalized_history_sync_cursor(sess)
         if cursor and cursor.get("provider_session_id") == provider_id:
-            path = contained_jsonl_path(Path(cursor["source_path"]), CODEX_SESSIONS_ROOT)
+            path = contained_jsonl_path(Path(cursor["source_path"]), native_history_root(sess, "codex"))
             if path is not None and codex_transcript_meta(path)[0] == provider_id:
-                CODEX_ROLLOUT_PATH_CACHE[provider_id] = path
+                if not sess.get("provider_account_id"):
+                    CODEX_ROLLOUT_PATH_CACHE[provider_id] = path
                 return path
-        return find_codex_history(provider_id)
+        return find_codex_history(provider_id, native_history_root(sess, "codex"))
     return None
 
 
@@ -50953,7 +51024,12 @@ def history_projection_notice(session_id: str) -> dict[str, Any]:
 def history_maintenance_key(sess: dict[str, Any]) -> list[Any]:
     provider_id = session_provider_id(sess)
     cursor = normalized_history_sync_cursor(sess)
-    source = (Path(cursor["source_path"]) if cursor else CODEX_ROLLOUT_PATH_CACHE.get(provider_id))
+    if sess.get("provider_account_id") and sess.get("backend") in {"codex", "claude"}:
+        root = native_history_root(sess, sess["backend"])
+        source = (contained_jsonl_path(Path(cursor["source_path"]), root) if cursor
+                  else CODEX_ROLLOUT_PATH_CACHE.get((str(root), provider_id)))
+    else:
+        source = (Path(cursor["source_path"]) if cursor else CODEX_ROLLOUT_PATH_CACHE.get(provider_id))
     return [2, sess.get("backend"), provider_id,
             list(history_file_stamp(events_path(str(sess["id"]))) or ()),
             str(source) if source else None,
@@ -51059,7 +51135,7 @@ async def filter_codex_history_for_import(
     worker = asyncio.create_task(asyncio.to_thread(
         filter_native_codex_history_items, session_id, provider_id,
         events_path(session_id), items, cancelled=cancelled.is_set,
-        source_path=source_path, root=CODEX_SESSIONS_ROOT, sync_checkpoint=sync_checkpoint,
+        source_path=source_path, root=native_history_root(STORE.sessions.get(session_id), "codex"), sync_checkpoint=sync_checkpoint,
         parse_item=lambda record: codex_history_event_item(record, expected_session_id=session_id),
     ))
     try:
@@ -51101,7 +51177,7 @@ async def prepare_imported_history_items(
 
         items = await asyncio.to_thread(
             filter_native_claude_mailbox_wake_items, session_id, provider_id, events_path(session_id), items,
-            source_path=source_path, root=CLAUDE_PROJECTS_ROOT, sync_checkpoint=sync_checkpoint,
+            source_path=source_path, root=native_history_root(STORE.sessions.get(session_id), "claude"), sync_checkpoint=sync_checkpoint,
             normalize_user=normalize_wake_user, normalize_full_user=normalize_full_wake_user,
             normalize_assistant=clean_assistant_text,
         )
@@ -51359,7 +51435,12 @@ async def import_session_history(sess: dict[str, Any], *, force: bool = False, l
         if await asyncio.to_thread(lambda: any(event.get("type") == "history_imported" for event in iter_session_events(session_id))):
             return {"imported": 0, "source_path": None, "message": "Gemini initial text history already imported; automatic reconciliation is not supported."}
         from gemini_import import initial_history
-        source, items = await asyncio.to_thread(initial_history, sys.modules[__name__], runner_env(), provider_id, str(sess.get("cwd") or ""), limit)
+        env = runner_env()
+        if sess.get("provider_account_id"):
+            from gemini_runtime import history_environment
+            store = PROVIDER_CONNECTION_STORE.scoped(sess)
+            env = history_environment(other_account_env(sess, env), sess, store.for_session(sess), store.root)
+        source, items = await asyncio.to_thread(initial_history, sys.modules[__name__], env, provider_id, str(sess.get("cwd") or ""), limit)
         return await append_imported_history(sess, source, items)
     if backend == BACKEND_CURSOR:
         # Initial public-text snapshot only. The private native store, not these
@@ -51371,7 +51452,8 @@ async def import_session_history(sess: dict[str, Any], *, force: bool = False, l
         )):
             return {"imported": 0, "source_path": None, "message": "Cursor initial history already imported."}
         try:
-            source, items = await asyncio.to_thread(cursor_initial_history, provider_id, str(sess.get("cwd") or ""), limit)
+            options = {"env": other_account_env(sess, {})} if sess.get("provider_account_id") else {}
+            source, items = await asyncio.to_thread(cursor_initial_history, provider_id, str(sess.get("cwd") or ""), limit, **options)
         except (OSError, ValueError, RecursionError):
             return {"imported": 0, "source_path": None, "message": "Cursor local history is unavailable; native resume is unchanged."}
         if source is None or not items:
@@ -52516,6 +52598,8 @@ def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, 
         public["subagent_limit_control"] = control
     # Provider ids are intentionally omitted from summary responses, but the
     # UI still needs the authoritative first-turn backend fence.
+    if "provider_account_id" in sess:
+        public["provider_account_id"] = sess["provider_account_id"]
     public["backend_locked"] = session_backend_locked(sess)
     # Capability, not proof of emptiness: dismiss-empty repeats the full proof.
     if sess.get("title") == "New chat" and not public["backend_locked"]:
@@ -52534,10 +52618,10 @@ def public_session(sess: dict[str, Any], *, summary: bool = False) -> dict[str, 
         public["provider_connection_catalog"] = PROVIDER_CONNECTION_STORE.catalog(sess["backend"], session=sess, summary=summary)
     public.pop("provider_connection_revision", None)
     if str(sess.get("backend") or DEFAULT_BACKEND) == BACKEND_CODEX:
-        public["codex_provider_control"] = CODEX_PROVIDER_STORE.control(
+        public["codex_provider_control"] = CODEX_PROVIDER_STORE.scoped(sess).control(
             sess, available=CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC, summary=summary)
     if public["codex_provider"] == "custom":
-        public["codex_provider_catalog"] = CODEX_PROVIDER_STORE.catalog(
+        public["codex_provider_catalog"] = CODEX_PROVIDER_STORE.scoped(sess).catalog(
             available=CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC, session=sess, summary=summary,
         )
     emergency_alert, emergency_count = emergency_summary(sess)
@@ -53357,6 +53441,36 @@ async def turn_start_blocker(*, ignore_session_id: str | None = None) -> str | N
     return None
 
 
+def codex_provider_store_for_session(session: dict | None):
+    if (session or {}).get("provider_account_id"):
+        account = PROVIDER_ACCOUNTS.get("codex", session["provider_account_id"])
+        if account["mode"] != "custom":
+            raise HTTPException(409, "Choose a custom Codex account to manage endpoint settings.")
+    return CODEX_PROVIDER_STORE.scoped(session)
+
+
+def native_account_env(session: dict | None, env: dict[str, str]) -> dict[str, str]:
+    if not session or not session.get("provider_account_id") or session.get("backend") not in {"codex", "claude"}:
+        return env
+    home = PROVIDER_ACCOUNTS.home_for_session(session)
+    return account_runtime_env(session["backend"], home, env) if home else env
+
+
+def native_history_root(session: dict | None, backend: str) -> Path:
+    if session and session.get("provider_account_id"):
+        home = PROVIDER_ACCOUNTS.home_for_session(session)
+        if home is not None:
+            return home / (".claude/projects" if backend == "claude" else ".codex/sessions")
+    return CLAUDE_PROJECTS_ROOT if backend == "claude" else CODEX_SESSIONS_ROOT
+
+
+def other_account_env(session: dict, env: dict) -> dict:
+    if session.get("provider_account_id") in (None, "default"):
+        return env
+    home = PROVIDER_ACCOUNTS.home_for_session(session)
+    return other_account_runtime.account_runtime_env(session["backend"], home, env)
+
+
 def runner_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDECODE")}
     # Every caller launches provider-controlled/runtime code. Never let a
@@ -53404,9 +53518,9 @@ def agent_runner_env(
     return env
 
 
-def codex_app_server_env(selected: dict | None = None) -> dict[str, str]:
-    """Process-wide environment; chat scope is supplied explicitly per thread."""
-    env = runner_env()
+def codex_app_server_env(selected: dict | None = None, *, session: dict | None = None) -> dict[str, str]:
+    """Each manager owns one credential environment; chat scope is supplied per thread."""
+    env = native_account_env(session, runner_env()) if session else runner_env()
     codex_dir = os.path.dirname(os.path.abspath(CODEX_BIN))
     if codex_dir and codex_dir not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = codex_dir + os.pathsep + env.get("PATH", "")
@@ -56311,7 +56425,8 @@ def codex_manager_owns_notification(manager: CodexAppServerManager, notification
             return owner is manager
         # An unsubscribed old native thread can still emit late events. Once
         # its session lease is gone it may never mutate the replacement state.
-        return not any(manager is item for item in CODEX_RETIRED_APP_SERVER_MANAGERS)
+        return (getattr(manager, "_agentsdock_account_id", None) == (STORE.sessions.get(session_id) or {}).get("provider_account_id")
+                and not any(manager is item for item in CODEX_RETIRED_APP_SERVER_MANAGERS))
     return True  # Newly created native identities are not bound to a chat yet.
 
 
@@ -56414,7 +56529,7 @@ async def refresh_codex_app_server_binary(*, force: bool = False) -> None:
     schedule_codex_manager_drain()
 
 
-async def refresh_codex_app_server_login(*, request_handoff: bool = False, source: str = "manager_lookup") -> bool:
+async def refresh_codex_app_server_login(*, request_handoff: bool = False, source: str = "manager_lookup", session=None) -> bool:
     """Change normal-Codex admission; never kill a credential-owning process.
 
     Ordinary lookups/catalog refreshes only observe native file revisions.
@@ -56427,22 +56542,28 @@ async def refresh_codex_app_server_login(*, request_handoff: bool = False, sourc
     # Sources are server-owned labels, never request text, account IDs or keys.
     if source not in {"manager_lookup", "turn_admission", "account_status", "catalog_refresh", "manual_login_reload"}:
         source = "manager_lookup"
+    account_id = (session or {}).get("provider_account_id")
     async with CODEX_LOGIN_PROBE_LOCK:
+        env = codex_app_server_env(session=session) if account_id else codex_app_server_env()
         if not await asyncio.to_thread(codex_auth.native_login_handoff_supported,
-                codex_app_server_env(), cwd=existing_cwd(DEFAULT_CWD)):
+                env, cwd=existing_cwd(DEFAULT_CWD)):
             return False
         revision = await asyncio.to_thread(codex_auth.native_login_revision,
-            codex_app_server_env(), cwd=existing_cwd(DEFAULT_CWD))
+            env, cwd=existing_cwd(DEFAULT_CWD))
         async with CODEX_GOALS_CONFIG_LOCK:
             async with CODEX_APP_SERVER_MANAGER_LOCK:
                 if CODEX_APP_SERVER_MANAGER_CLEANUP_EPOCH is not None or CODEX_AUTH_LOCK.locked() or CODEX_MANAGER_CLOSING:
                     return False
-                observed_change = revision is not None and revision != CODEX_LOGIN_REVISION
-                CODEX_LOGIN_REVISION = revision
-                if observed_change or request_handoff:
-                    expire_codex_login_diagnostic()
+                if account_id:
+                    CODEX_ACCOUNT_LOGIN_REVISIONS[account_id] = revision
+                else:
+                    observed_change = revision is not None and revision != CODEX_LOGIN_REVISION
+                    CODEX_LOGIN_REVISION = revision
+                    if observed_change or request_handoff:
+                        expire_codex_login_diagnostic()
                 for manager in codex_app_server_managers():
-                    if getattr(manager, "_agentsdock_provider_revision", None):
+                    if (getattr(manager, "_agentsdock_provider_revision", None)
+                            or getattr(manager, "_agentsdock_account_id", None) != account_id):
                         continue
                     previous = getattr(manager, "_agentsdock_login_revision", None)
                     changed = revision is not None and revision != previous
@@ -56459,6 +56580,8 @@ async def refresh_codex_app_server_login(*, request_handoff: bool = False, sourc
                         manager._agentsdock_login_superseded = True
                         if not any(manager is item for item in CODEX_RETIRED_APP_SERVER_MANAGERS):
                             CODEX_RETIRED_APP_SERVER_MANAGERS.append(manager)
+                        if account_id and CODEX_CUSTOM_APP_SERVER_MANAGERS.get("account:" + account_id) is manager:
+                            CODEX_CUSTOM_APP_SERVER_MANAGERS.pop("account:" + account_id)
                         if CODEX_APP_SERVER_MANAGER is manager:
                             CODEX_APP_SERVER_MANAGER = None
     schedule_codex_manager_drain()
@@ -56733,7 +56856,7 @@ async def prepare_codex_login_turn(session: dict[str, Any]) -> None:
         raise HTTPException(409, "Codex could not prepare this chat's context on the current endpoint. Select the requested connection again to retry; the chat and draft are retained.")
     if codex_provider.session_choice(session.get("codex_provider")) == "custom":
         return
-    await refresh_codex_app_server_login(source="turn_admission")
+    await refresh_codex_app_server_login(source="turn_admission", **({"session": session} if session.get("provider_account_id") else {}))
     manager = existing_codex_app_server_manager(session)
     if getattr(manager, "_agentsdock_login_superseded", False) is not True:
         return
@@ -56785,26 +56908,28 @@ async def drain_retired_codex_managers() -> None:
                         or any(not turn._completed for turn in client._turns_by_thread.values())):
                     continue
                 await manager.close()
-                CODEX_RETIRED_APP_SERVER_MANAGERS.remove(manager)
+                if manager in CODEX_RETIRED_APP_SERVER_MANAGERS:
+                    CODEX_RETIRED_APP_SERVER_MANAGERS.remove(manager)
 
 
 def existing_codex_app_server_manager(sess: dict[str, Any] | None = None) -> CodexAppServerManager | None:
-    revision = None
+    account_id = (sess or {}).get("provider_account_id")
+    revision = "account:" + account_id if account_id else None
     if sess is not None and codex_provider.session_choice(sess.get("codex_provider")) == "custom":
         revision = sess.get("codex_provider_revision")
         if not revision:
             try:
-                revision = CODEX_PROVIDER_STORE.for_session(sess)["credential_id"]
+                revision = CODEX_PROVIDER_STORE.scoped(sess).for_session(sess)["credential_id"]
             except HTTPException:
                 return None
     session_id = str((sess or {}).get("id") or "")
     owner = CODEX_SESSION_APP_SERVER_MANAGERS.get(session_id)
     if not (owner is not None and any(owner is item for item in codex_app_server_managers())
-            and getattr(owner, "_agentsdock_provider_revision", None) == revision):
+            and getattr(owner, "_agentsdock_route_key", getattr(owner, "_agentsdock_provider_revision", None)) == revision):
         thread_id = str(session_provider_id(sess) or "") if sess else ""
         owner = next((item for item in codex_app_server_managers()
                       if thread_id and item.is_thread_loaded(thread_id)
-                      and getattr(item, "_agentsdock_provider_revision", None) == revision), None)
+                      and getattr(item, "_agentsdock_route_key", getattr(item, "_agentsdock_provider_revision", None)) == revision), None)
     manager = owner or (CODEX_CUSTOM_APP_SERVER_MANAGERS.get(revision) if revision else CODEX_APP_SERVER_MANAGER)
     return manager
 
@@ -56816,8 +56941,8 @@ def existing_codex_app_server_manager_for_thread(thread_id: str) -> CodexAppServ
     manager = next((item for item in codex_app_server_managers() if item.is_thread_loaded(thread_id)), None)
     if manager is not None:
         return manager
-    selected = CODEX_PROVIDER_STORE.for_thread(thread_id)
-    return CODEX_CUSTOM_APP_SERVER_MANAGERS.get(selected["credential_id"]) if selected else None
+    scope = codex_thread_account_scope(thread_id)
+    return existing_codex_app_server_manager(scope) if scope else None
 
 
 async def codex_app_server_manager_for_thread(thread_id: str) -> CodexAppServerManager:
@@ -56828,20 +56953,28 @@ async def codex_app_server_manager_for_thread(thread_id: str) -> CodexAppServerM
     if owner is not None:
         retain_codex_manager_caller(owner, "")
         return owner
-    selected = CODEX_PROVIDER_STORE.for_thread(thread_id)
-    return await codex_app_server_manager({"codex_provider": "custom",
-        "codex_provider_revision": selected["credential_id"],
-        "codex_provider_binding": codex_provider.binding(selected)} if selected else None)
+    return await codex_app_server_manager(codex_thread_account_scope(thread_id))
+
+
+def codex_thread_account_scope(thread_id: str) -> dict | None:
+    account_id = CODEX_PROVIDER_STORE.thread_account(thread_id)
+    scope = {"backend": "codex", "provider_account_id": account_id} if account_id else {}
+    selected = CODEX_PROVIDER_STORE.scoped(scope).for_thread(thread_id)
+    if selected:
+        scope.update(codex_provider="custom", codex_provider_revision=selected["credential_id"],
+                     codex_provider_binding=codex_provider.binding(selected))
+    return scope or None
 
 
 async def prepare_codex_app_server_process(manager: CodexAppServerManager, selected: dict | None) -> None:
     manager._agentsdock_binary_identity = await asyncio.to_thread(codex_binary_identity)
     if not selected:
+        env = manager.client.env_factory() if getattr(manager, "_agentsdock_account_id", None) else codex_app_server_env()
         manager._agentsdock_login_revision = await asyncio.to_thread(codex_auth.native_login_revision,
-            codex_app_server_env(), cwd=existing_cwd(DEFAULT_CWD))
+            env, cwd=existing_cwd(DEFAULT_CWD))
     if selected:
         await codex_provider.prepare_native_catalog(
-            CODEX_BIN, codex_app_server_env(), CODEX_PROVIDER_STORE.root / "native-models.json")
+            CODEX_BIN, manager.client.env_factory(), getattr(manager, "_agentsdock_store", CODEX_PROVIDER_STORE).root / "native-models.json")
 
 
 PROVIDER_USAGE = provider_usage.ProviderUsage()
@@ -56887,17 +57020,26 @@ async def codex_app_server_manager(sess: dict[str, Any] | None = None, *, allow_
     global CODEX_APP_SERVER_MANAGER_EPOCH
     ensure_provider_manager_factory_admission(codex=True)
     await refresh_codex_app_server_binary()
-    await refresh_codex_app_server_login()
-    selected = CODEX_PROVIDER_STORE.for_session(sess, include_key=True) if sess is not None else None
-    revision = selected["credential_id"] if selected else None
+    account_id = (sess or {}).get("provider_account_id")
+    if not account_id:
+        await refresh_codex_app_server_login()
+    elif (sess or {}).get("codex_provider") != "custom":
+        await refresh_codex_app_server_login(session=sess)
+    store = CODEX_PROVIDER_STORE.scoped(sess) if account_id else CODEX_PROVIDER_STORE
+    selected = store.for_session(sess, include_key=True) if sess is not None else None
+    revision = selected["credential_id"] if selected else ("account:" + account_id if account_id else None)
     session_id = str((sess or {}).get("id") or "")
     # Manager lookup shares the provider reconfiguration barrier, including the
     # fast path, so a sign-in reload cannot race a retained/created generation.
     async with CODEX_GOALS_CONFIG_LOCK:
         ensure_provider_manager_factory_admission(codex=True)
+        if account_id:
+            # A catalog/usage caller can be waiting here while the unused
+            # account is removed. Revalidate before leasing any generation.
+            PROVIDER_ACCOUNTS.home_for_session(sess)
         manager = existing_codex_app_server_manager(sess) if sess is not None else None
         if manager is not None and (not any(manager is item for item in codex_app_server_managers())
-                                   or getattr(manager, "_agentsdock_provider_revision", None) != revision):
+                                   or getattr(manager, "_agentsdock_route_key", getattr(manager, "_agentsdock_provider_revision", None)) != revision):
             CODEX_SESSION_APP_SERVER_MANAGERS.pop(session_id, None)
             manager = None
         manager = manager or (CODEX_CUSTOM_APP_SERVER_MANAGERS.get(revision) if revision else CODEX_APP_SERVER_MANAGER)
@@ -56919,13 +57061,15 @@ async def codex_app_server_manager(sess: dict[str, Any] | None = None, *, allow_
                     CODEX_BIN,
                     **({"selected": selected} if selected else {}),
                     cwd=existing_cwd(DEFAULT_CWD),
-                    env_factory=(lambda selected=selected: codex_app_server_env(selected)) if selected else codex_app_server_env,
+                    env_factory=(lambda: codex_app_server_env(selected, session={"backend": "codex", "provider_account_id": account_id})) if account_id else (
+                        (lambda: codex_app_server_env(selected)) if selected else codex_app_server_env),
                     app_server_args=(
                         (() if CODEX_GOALS_ENABLED else ("--disable", "goals"))
+                        + (("-c", 'cli_auth_credentials_store="file"', "-c", 'model_provider="openai"') if account_id and not selected else ())
                         + (codex_provider.registration_args(selected) + codex_provider.config_args({
                             "model_provider": codex_provider.PROVIDER_ID,
                             "cli_auth_credentials_store": "ephemeral",
-                            "model_catalog_json": str(CODEX_PROVIDER_STORE.root / "native-models.json"),
+                            "model_catalog_json": str(store.root / "native-models.json"),
                         }) if selected else ())
                     ),
                     before_start=lambda: prepare_codex_app_server_process(manager, selected),
@@ -56962,8 +57106,12 @@ async def codex_app_server_manager(sess: dict[str, Any] | None = None, *, allow_
                 manager.add_notification_handler(cache_codex_approval_item)
                 manager.add_notification_handler(schedule_codex_manager_drain)
                 manager._agentsdock_binary_identity = CODEX_BINARY_IDENTITY
-                manager._agentsdock_provider_revision = revision
-                manager._agentsdock_login_revision = CODEX_LOGIN_REVISION if not selected else None
+                manager._agentsdock_account_id = account_id
+                manager._agentsdock_store = store
+                manager._agentsdock_route_key = revision
+                manager._agentsdock_provider_revision = selected["credential_id"] if selected else None
+                manager._agentsdock_login_revision = (None if selected else
+                    CODEX_ACCOUNT_LOGIN_REVISIONS.get(account_id) if account_id else CODEX_LOGIN_REVISION)
                 CODEX_APP_SERVER_MANAGER_EPOCH += 1
                 if revision:
                     CODEX_CUSTOM_APP_SERVER_MANAGERS[revision] = manager
@@ -60729,13 +60877,51 @@ def record_runtime_success(backend: str) -> None:
     store_runtime_diagnostic(current, preserve_last_error=False)
 
 
+def named_native_login_status(backend: str, env: dict[str, str]) -> dict:
+    executable = shutil.which(CODEX_BIN if backend == "codex" else CLAUDE_BIN, path=env["PATH"])
+    if not executable:
+        return runtime_diagnostic_payload(backend, "missing", installed=False, authenticated=None,
+            message="Install the native CLI on this server.")
+    command = [executable, "login", "status"] if backend == "codex" else [executable, "auth", "status", "--json"]
+    try:
+        # The exit code is sufficient. Do not capture account emails or auth output.
+        status = subprocess.run(command, cwd=env["HOME"], env=env, timeout=8,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return runtime_diagnostic_payload(backend, "unknown", installed=True, authenticated=None,
+            message="The selected account's CLI did not return a sign-in status.")
+    ready = status.returncode == 0
+    return runtime_diagnostic_payload(backend, "ready" if ready else "unauthenticated",
+        installed=True, authenticated=ready, message="Signed in." if ready else "Sign in to this account on the server.")
+
+
+async def named_native_catalog(backend: str, account_id: str, *, refresh=False) -> dict:
+    account = PROVIDER_ACCOUNTS.get(backend, account_id)
+    if backend not in {"codex", "claude"} or account["mode"] != "native":
+        raise HTTPException(400, "Choose a native Codex or Claude account.")
+    session = {"backend": backend, "provider_account_id": account_id}
+    env = native_account_env(session, runner_env())
+    diagnostic = await asyncio.to_thread(named_native_login_status, backend, env)
+    ready = diagnostic["status"] == "ready"
+    catalog = {"models": [], "efforts": [], "discovery_status": "unavailable"}
+    if ready:
+        if backend == "codex":
+            catalog = await asyncio.to_thread(discover_codex_catalog, session=session)
+        else:
+            catalog = await asyncio.to_thread(parse_claude_help_catalog, session=session)
+    return {**catalog, "available": ready, "native_credentials_present": ready,
+            "diagnostic": public_runtime_diagnostic(diagnostic)}
+
+
 async def ensure_runtime_available(backend: str, *, session: dict[str, Any] | None = None) -> dict[str, Any]:
     if backend == BACKEND_GEMINI:
         from gemini_runtime import probe, API_ONLY_MESSAGE
         if (session or {}).get("provider_connection") != "custom":
             raise HTTPException(409, API_ONLY_MESSAGE)
-        diagnostic = await asyncio.to_thread(probe, runner_env())
-        store_runtime_diagnostic(diagnostic)
+        base_env = other_account_env(session, runner_env()) if session.get("provider_account_id") else runner_env()
+        diagnostic = await asyncio.to_thread(probe, base_env)
+        if not session.get("provider_account_id"):
+            store_runtime_diagnostic(diagnostic)
         if diagnostic.get("status") != "ready":
             raise HTTPException(503, diagnostic.get("message"))
         if (session or {}).get("provider_connection") == "custom":
@@ -60743,7 +60929,40 @@ async def ensure_runtime_available(backend: str, *, session: dict[str, Any] | No
             selected = PROVIDER_CONNECTION_STORE.for_session(session)
             provider_connections.require_model({**selected, "model": default_model(selected)})
         return diagnostic
-    diagnostic = await asyncio.to_thread(runtime_diagnostic, backend)
+    if (session or {}).get("provider_account_id") and backend in {"cursor", "opencode"}:
+        account = PROVIDER_ACCOUNTS.get(backend, session["provider_account_id"])
+        custom = session.get("provider_connection") == "custom"
+        if custom != (account["mode"] == "custom"):
+            raise HTTPException(409, "This chat’s selected account does not match its sign-in method.")
+        executable = await asyncio.to_thread(provider_login_executable, backend)
+        if not executable:
+            raise HTTPException(503, "Install a compatible provider CLI on the selected server.")
+        env = other_account_env(session, runner_env())
+        if backend == "cursor":
+            await cursor_api_key.require_isolation(executable, env)
+        if custom:
+            selected = PROVIDER_CONNECTION_STORE.for_session(session)
+            if backend == "opencode":
+                provider_connections.require_model(selected)
+        # Native requests determine whether this account can use its selected
+        # model. Neither a different account’s login nor its cached failures
+        # are evidence about a named profile.
+        return runtime_diagnostic_payload(backend, "ready", installed=True, authenticated=True if custom else None,
+            message="The selected account’s API is configured." if custom else "The selected CLI account can start a turn.",
+            executable=executable)
+    if (session or {}).get("provider_account_id") and backend in {"claude", "codex"}:
+        env = native_account_env(session, runner_env())
+        custom = session.get("provider_connection") == "custom" or session.get("codex_provider") == "custom"
+        if custom:
+            executable = shutil.which(CODEX_BIN if backend == "codex" else CLAUDE_BIN, path=env["PATH"])
+            diagnostic = {"backend": backend, "installed": bool(executable), "status": "unknown"}
+        else:
+            diagnostic = await asyncio.to_thread(named_native_login_status, backend, env)
+            if diagnostic["status"] != "ready":
+                raise HTTPException(503, {key: diagnostic.get(key) for key in ("backend", "status", "message")} | {"code": "runtime_unavailable"})
+            return diagnostic
+    else:
+        diagnostic = await asyncio.to_thread(runtime_diagnostic, backend)
     if (session or {}).get("provider_connection") == "custom":
         selected = PROVIDER_CONNECTION_STORE.for_session(session)
         if backend != BACKEND_CURSOR:
@@ -60762,7 +60981,8 @@ async def ensure_runtime_available(backend: str, *, session: dict[str, Any] | No
         # runtime from renewing it, or noticing an external login on retry.
         return diagnostic
     if backend == BACKEND_CODEX and codex_provider.session_choice((session or {}).get("codex_provider")) == "custom":
-        CODEX_PROVIDER_STORE.for_session(session)
+        store = CODEX_PROVIDER_STORE.scoped(session) if session.get("provider_account_id") else CODEX_PROVIDER_STORE
+        store.for_session(session)
         if CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC and diagnostic.get("installed") is True:
             return {**diagnostic, "status": "ready", "authenticated": True,
                 "message": "The custom Codex endpoint and provider key are configured."}
@@ -60872,8 +61092,8 @@ def load_codex_user_config(path: Path) -> dict[str, Any]:
     return payload
 
 
-def codex_user_config_defaults() -> tuple[str, str, str]:
-    path = codex_user_config_path()
+def codex_user_config_defaults(path: Path | None = None) -> tuple[str, str, str]:
+    path = path or codex_user_config_path()
     try:
         payload = load_codex_user_config(path)
     except Exception as exc:
@@ -60894,9 +61114,9 @@ def codex_normal_model_provider() -> str:
         return "openai"
 
 
-def codex_user_developer_instructions() -> str:
+def codex_user_developer_instructions(path: Path | None = None) -> str:
     try:
-        payload = load_codex_user_config(codex_user_config_path())
+        payload = load_codex_user_config(path or codex_user_config_path())
     except Exception as exc:
         logger.debug("codex developer instruction discovery skipped: %s", exc)
         return ""
@@ -60942,7 +61162,7 @@ def codex_app_server_service_tier(service_tier: str) -> str:
     return CODEX_APP_SERVER_SERVICE_TIER_ALIASES.get(clean, clean)
 
 
-def discover_codex_catalog() -> dict[str, Any]:
+def discover_codex_catalog(*, session=None) -> dict[str, Any]:
     global CODEX_MODEL_MIGRATION_TARGET
     models: list[dict[str, Any]] = []
     model_options: list[dict[str, Any]] = []
@@ -60955,9 +61175,16 @@ def discover_codex_catalog() -> dict[str, Any]:
     default_service_tier = ""
     model_source = "codex debug models"
     effort_source = "codex debug models"
-    configured_model, configured_effort, configured_service_tier = codex_user_config_defaults()
+    env = native_account_env(session, runner_env()) if session else None
+    configured_model, configured_effort, configured_service_tier = (
+        codex_user_config_defaults(Path(env["CODEX_HOME"]) / "config.toml") if env else codex_user_config_defaults())
     try:
-        payload = json.loads(run_catalog_command([CODEX_BIN, "debug", "models"]))
+        if env:
+            process = subprocess.run([CODEX_BIN, "debug", "models"], env=env, cwd=env["HOME"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=8)
+            payload = json.loads(process.stdout)
+        else:
+            payload = json.loads(run_catalog_command([CODEX_BIN, "debug", "models"]))
         raw_models = payload.get("models") if isinstance(payload, dict) else None
         if isinstance(raw_models, list):
             models = [model for model in raw_models if isinstance(model, dict)]
@@ -60966,7 +61193,7 @@ def discover_codex_catalog() -> dict[str, Any]:
         model_source = f"{model_source} failed"
         effort_source = f"{effort_source} failed"
 
-    replacements = codex_retired_model_replacements()
+    replacements = {} if session else codex_retired_model_replacements()
     visible_models = [
         model for model in models
         if str(model.get("visibility") or "list") == "list" and model.get("supported_in_api", True) is not False
@@ -61277,7 +61504,8 @@ def discover_claude_native_models() -> tuple[list[dict[str, Any]], str]:
         return [], "unavailable"
 
 
-def parse_claude_help_catalog() -> dict[str, Any]:
+def parse_claude_help_catalog(*, session=None) -> dict[str, Any]:
+    env = native_account_env(session, runner_env()) if session else None
     model_options: list[dict[str, Any]] = []
     effort_options: list[dict[str, Any]] = []
     configured_default_model = (
@@ -61285,13 +61513,22 @@ def parse_claude_help_catalog() -> dict[str, Any]:
         or os.environ.get("ANTHROPIC_MODEL")
         or agentsdock_setting("CLAUDE_MODEL", "")
     )
-    default_model = configured_default_model or "sonnet"
+    configured_default_model = "" if env else configured_default_model
+    default_model = ("default" if env else configured_default_model or "sonnet")
     default_effort = os.environ.get("CLAUDE_EFFORT") or agentsdock_setting("CLAUDE_EFFORT", "")
+    if env:
+        default_effort = ""
     supports_ultracode = claude_supports_effort("ultracode")
     # Optional candidate discovery must leave time for the native picker,
     # especially if a configured API endpoint is slow or unreachable.
-    provider_options, provider_status = discover_claude_provider_models(timeout_seconds=2.0)
-    native_options, native_status = discover_claude_native_models()
+    if env:
+        from claude_model_catalog import cached_native_models
+        rows = cached_native_models(CLAUDE_BIN, env=env)
+        native_options, native_status = (rows, "success") if rows is not None else ([], "unavailable")
+        provider_options, provider_status = [], "unavailable"
+    else:
+        provider_options, provider_status = discover_claude_provider_models(timeout_seconds=2.0)
+        native_options, native_status = discover_claude_native_models()
     help_text = ""
     help_available = False
     try:
@@ -61368,7 +61605,7 @@ def parse_claude_help_catalog() -> dict[str, Any]:
     }
 
 
-def discover_opencode_catalog(*, executable: str | None = None, refresh: bool = False) -> dict[str, Any]:
+def discover_opencode_catalog(*, executable: str | None = None, refresh: bool = False, command=None) -> dict[str, Any]:
     """Discover models from the OpenCode CLI.
 
     `opencode models` prints connected providers' inventory as `provider/model`
@@ -61377,6 +61614,7 @@ def discover_opencode_catalog(*, executable: str | None = None, refresh: bool = 
     """
     from opencode_agent_client import parse_opencode_models_list
 
+    command = command or run_catalog_command
     model_source = "opencode models"
     discovery_status = "ready"
     try:
@@ -61385,7 +61623,7 @@ def discover_opencode_catalog(*, executable: str | None = None, refresh: bool = 
             raise RuntimeError("no compatible OpenCode executable is available")
         model_source = f"{Path(executable).name} models"
         try:
-            output = run_catalog_command([executable, "models", *(["--refresh"] if refresh else [])])
+            output = command([executable, "models", *(["--refresh"] if refresh else [])])
         except Exception:
             if not refresh or runtime_catalog_budget_expired():
                 raise
@@ -61393,7 +61631,7 @@ def discover_opencode_catalog(*, executable: str | None = None, refresh: bool = 
             # for its current inventory within the remaining shared budget;
             # do not resurrect another account's server/client cached rows or
             # claim that this fallback confirms a successful online refresh.
-            output = run_catalog_command([executable, "models"])
+            output = command([executable, "models"])
             discovery_status = "unavailable"
             model_source += " (registry refresh unavailable; native cached registry)"
         parsed = parse_opencode_models_list(output)
@@ -61440,7 +61678,7 @@ def discover_opencode_catalog(*, executable: str | None = None, refresh: bool = 
     }
 
 
-def discover_cursor_catalog(*, executable: str | None = None) -> dict[str, Any]:
+def discover_cursor_catalog(*, executable: str | None = None, command=None) -> dict[str, Any]:
     """Discover per-account Cursor models from the compatible executable.
 
     Free-plan Cursor accounts still list every model name here, but reject
@@ -61464,13 +61702,14 @@ def discover_cursor_catalog(*, executable: str | None = None) -> dict[str, Any]:
         parse_cursor_models_list,
     )
 
+    command = command or run_catalog_command
     model_source = f"{Path(executable or CURSOR_BIN).name} --list-models"
     try:
         executable = executable or resolve_cursor_executable()
         if executable is None:
             raise RuntimeError("no compatible Cursor executable is available")
         model_source = f"{Path(executable).name} --list-models"
-        output = run_catalog_command([executable, "--list-models"])
+        output = command([executable, "--list-models"])
         parsed = parse_cursor_models_list(output)
     except Exception as exc:
         logger.warning(
@@ -61483,7 +61722,7 @@ def discover_cursor_catalog(*, executable: str | None = None) -> dict[str, Any]:
     is_free_tier = False
     try:
         if executable and not runtime_catalog_budget_expired():
-            about_output = run_catalog_command([executable, "about"])
+            about_output = command([executable, "about"])
             is_free_tier = cursor_account_is_free_tier(parse_cursor_account_tier(about_output))
     except Exception as exc:
         logger.warning(
@@ -61520,6 +61759,50 @@ def discover_cursor_catalog(*, executable: str | None = None) -> dict[str, Any]:
         "default_model": str(default_entry.get("id") or "auto"),
         "default_effort": None,
     }
+
+
+
+async def named_cli_account_metadata(backend, account_id):
+    if PROVIDER_ACCOUNTS.get(backend, account_id)["mode"] != "native":
+        raise HTTPException(409, "Select a CLI account for sign-in details.")
+    session = {"backend": backend, "provider_account_id": account_id}
+    if backend == "claude":
+        return await asyncio.to_thread(provider_connections.native_account_metadata, backend,
+                                       env=native_account_env(session, runner_env()))
+    executable = await asyncio.to_thread(provider_login_executable, backend)
+    return await asyncio.to_thread(other_account_runtime.native_status, backend,
+                                   PROVIDER_ACCOUNTS.home_for_session(session), executable, runner_env())
+
+
+async def named_other_catalog(backend, account_id, *, refresh=False):
+    if PROVIDER_ACCOUNTS.get(backend, account_id)["mode"] != "native":
+        raise HTTPException(409, "Choose a native CLI account.")
+    session = {"backend": backend, "provider_account_id": account_id}
+    home = PROVIDER_ACCOUNTS.home_for_session(session)
+    executable = await asyncio.to_thread(provider_login_executable, backend)
+    metadata = await asyncio.to_thread(other_account_runtime.native_status, backend, home, executable, runner_env())
+    available = metadata["status"] == "ready"
+    diagnostic = runtime_diagnostic_payload(backend, metadata["status"], installed=bool(executable),
+        authenticated=metadata["authenticated"], message="OpenCode is installed and can run free models."
+        if available and backend == "opencode" and not metadata["authenticated"] else None)
+    diagnostic["action"] = None
+    result = {"models": [], "efforts": [], "default_model": None, "default_effort": None,
+              "discovery_status": "unavailable", "available": available,
+              "native_credentials_present": metadata["authenticated"] is True,
+              "diagnostic": public_runtime_diagnostic(diagnostic)}
+    if available:
+        env = other_account_env(session, runner_env())
+        def command(argv):
+            completed = other_account_runtime.profile_command(argv, env=env, timeout=12)
+            if completed.returncode:
+                raise RuntimeError("The account model catalog could not be read.")
+            return completed.stdout
+        if backend == "opencode":
+            values = await asyncio.to_thread(discover_opencode_catalog, executable=executable, refresh=refresh, command=command)
+        else:
+            values = await asyncio.to_thread(discover_cursor_catalog, executable=executable, command=command)
+        result.update(values)
+    return result
 
 
 def discover_runtime_catalog(*, force_runtime_probe: bool = False) -> dict[str, Any]:
@@ -61628,7 +61911,8 @@ def codex_thread_instructions(session_id: str, sess: dict[str, Any]) -> str:
         terminal_session=terminal_session_name(session_id),
         chat_id=session_id,
     )
-    user_developer_instructions = codex_user_developer_instructions()
+    user_developer_instructions = (codex_user_developer_instructions(native_history_root(sess, "codex").parent / "config.toml")
+                                   if sess.get("provider_account_id") else codex_user_developer_instructions())
     return "\n\n".join(
         value
         for value in (
@@ -61651,16 +61935,22 @@ def codex_thread_instruction_hash(session_id: str, sess: dict[str, Any]) -> str:
 
 
 def codex_runtime_settings(sess: dict[str, Any]) -> tuple[str, str, str]:
-    selected = CODEX_PROVIDER_STORE.for_session(sess)
-    CODEX_PROVIDER_STORE.require_thread(session_codex_thread_id(sess), selected)
+    store = CODEX_PROVIDER_STORE.scoped(sess) if sess.get("provider_account_id") else CODEX_PROVIDER_STORE
+    selected = store.for_session(sess)
+    store.require_thread(session_codex_thread_id(sess), selected)
     if selected:
         model = selected.get("model")
         if not model:
             raise HTTPException(409, "Choose a model for this custom endpoint in the chat settings.")
-        catalog = CODEX_PROVIDER_STORE.cached_catalog(selected)
+        catalog = store.cached_catalog(selected)
         return model, codex_provider.runtime_effort(selected, catalog, sess.get("effort")), ""
-    configured_model, configured_effort, configured_service_tier = codex_user_config_defaults()
-    model = codex_available_model(str(sess.get("model") or configured_model or CODEX_DEFAULT_MODEL).strip())
+    named = sess.get("provider_account_id")
+    configured_model, configured_effort, configured_service_tier = (
+        codex_user_config_defaults(native_history_root(sess, "codex").parent / "config.toml") if named else codex_user_config_defaults()
+    )
+    model = str(sess.get("model") or configured_model or CODEX_DEFAULT_MODEL).strip()
+    if not named:
+        model = codex_available_model(model)
     effort = clamp_codex_runtime_effort(
         model,
         sess.get("effort") or configured_effort or CODEX_DEFAULT_EFFORT,
@@ -61678,7 +61968,7 @@ async def migrate_retired_codex_selection(
     No native transcript edits, forks, auth changes, or retries. Native
     compaction/recovery remains Codex-owned and can still fail independently.
     """
-    if sess.get("backend") != BACKEND_CODEX or sess.get("codex_provider") == "custom":
+    if sess.get("backend") != BACKEND_CODEX or sess.get("codex_provider") == "custom" or sess.get("provider_account_id"):
         return sess
     configured_model, _effort, _tier = codex_user_config_defaults()
     previous = str(previous_model or sess.get("model") or configured_model or CODEX_DEFAULT_MODEL).strip()
@@ -61804,9 +62094,12 @@ def codex_thread_params(
         params["developerInstructions"] = developer_instructions
     if model:
         params["model"] = model
-    selected = CODEX_PROVIDER_STORE.for_session(sess)
+    store = CODEX_PROVIDER_STORE.scoped(sess) if sess.get("provider_account_id") else CODEX_PROVIDER_STORE
+    selected = store.for_session(sess)
     if selected:
         params["modelProvider"] = codex_provider.PROVIDER_ID
+    elif sess.get("provider_account_id"):
+        params["modelProvider"] = "openai"
     elif sess.get("_codex_provider_switched"):
         params["modelProvider"] = codex_normal_model_provider()
     if service_tier:
@@ -61827,8 +62120,8 @@ def codex_thread_params(
         # Custom endpoints must not inherit reasoning-summary parameters from
         # the normal account. Effort is replaced explicitly on every turn.
         flat_config["model_reasoning_summary"] = codex_provider.runtime_summary(
-            selected, CODEX_PROVIDER_STORE.cached_catalog(selected))
-        flat_config["model_catalog_json"] = str(CODEX_PROVIDER_STORE.root / "native-models.json")
+            selected, store.cached_catalog(selected))
+        flat_config["model_catalog_json"] = str(store.root / "native-models.json")
     reserved_prefix = f"mcp_servers.{CODEX_PROVIDER_MCP_NAME}"
     for key in tuple(flat_config):
         if key == reserved_prefix or key.startswith(reserved_prefix + "."):
@@ -62240,7 +62533,7 @@ async def ensure_codex_app_server_thread(
                     "serviceName": "AgentsDock",
                 }
             )
-            await asyncio.to_thread(CODEX_PROVIDER_STORE.record_thread, provider_id, CODEX_PROVIDER_STORE.for_session(sess))
+            await asyncio.to_thread(CODEX_PROVIDER_STORE.scoped(sess).record_thread, provider_id, CODEX_PROVIDER_STORE.scoped(sess).for_session(sess))
             await pin_codex_app_server_thread(provider_id, manager)
             pinned = True
         elif already_loaded and policy_changed:
@@ -62676,6 +62969,8 @@ def build_claude_cmd(
         cmd.extend(["--model", str(sess["model"])])
     if sess.get("effort"):
         cmd.extend(["--effort", str(sess["effort"])])
+    if sess.get("provider_account_id"):
+        cmd.extend(["--setting-sources", "user"])
     runtime_settings = print_routing_settings(manifest_path)
     subagent_limit = sess.get("subagent_limit")
     if type(subagent_limit) is int and subagent_limit > 0:
@@ -62740,7 +63035,8 @@ def claude_sdk_configuration_key(
         "effort": str(sess.get("effort") or ""),
         "system_prompt": system_prompt,
         "permission_mode": effective_claude_permission_mode(sess),
-        "setting_sources": ["user", "project", "local"],
+        "setting_sources": ["user"] if sess.get("provider_account_id") else ["user", "project", "local"],
+        **({"provider_account_id": sess["provider_account_id"]} if sess.get("provider_account_id") else {}),
         "background_tracking_hooks": 3,
         "allow_dangerously_skip_permissions": True,
         "replay_user_messages": True,
@@ -62775,6 +63071,9 @@ def build_claude_sdk_options(
     # then keep it out of options/env/configuration identity entirely.
     validate_provider_runtime_env(provider_runtime_env)
     env = agent_runner_env(session_id)
+    home = PROVIDER_ACCOUNTS.home_for_session(sess) if sess.get("provider_account_id") else None
+    if home:
+        env = account_runtime_env("claude", home, env)
     # Claude Agent SDK overlays ``options.env`` onto the server process's
     # environment rather than replacing it.  Missing keys therefore inherit
     # into the provider-controlled CLI even though ``agent_runner_env``
@@ -62782,7 +63081,8 @@ def build_claude_sdk_options(
     # with an empty value at this final transport boundary.
     for inherited_name in tuple(os.environ):
         if (
-            inherited_name in PROVIDER_SECRET_ENV_NAMES
+            (home and inherited_name not in env)
+            or inherited_name in PROVIDER_SECRET_ENV_NAMES
             or is_provider_runtime_env_name(inherited_name)
         ):
             env[inherited_name] = ""
@@ -62919,7 +63219,7 @@ def build_claude_sdk_options(
         mcp_servers={CLAUDE_PROVIDER_MCP_SERVER_NAME: agentsdock_mcp},
         resume=provider_id,
         fork_session=bool(provider_id and sess.get("fork_from")),
-        setting_sources=["user", "project", "local"],
+        setting_sources=["user"] if home else ["user", "project", "local"],
         # Newer Claude models omit user-visible thinking text unless the SDK
         # explicitly requests summaries. Keep adaptive thinking tied to the
         # selected effort while exposing only Claude's provider-approved
@@ -63163,9 +63463,10 @@ async def discover_session_provider_commands(
     if backend == BACKEND_GEMINI:
         from gemini_runtime import build_environment, list_native_skills, resolve_executable, GeminiConfigurationError
         def discover_gemini():
-            connection = PROVIDER_CONNECTION_STORE.for_session(session)
-            profile = PROVIDER_CONNECTION_STORE.root / ("gemini-runtime-" + connection["credential_id"]) if connection else None
-            env = build_environment(runner_env(), cwd=cwd, api_home=profile,
+            store = PROVIDER_CONNECTION_STORE.scoped(session) if session.get("provider_account_id") else PROVIDER_CONNECTION_STORE
+            connection = store.for_session(session)
+            profile = store.root / ("gemini-runtime-" + connection["credential_id"]) if connection else None
+            env = build_environment(other_account_env(session, runner_env()), cwd=cwd, api_home=profile,
                 api_key=connection.get("api_key") if connection else None,
                 base_url=connection.get("base_url") if connection else None,
                 native_history=bool(session.get("gemini_native_history")))
@@ -63182,7 +63483,7 @@ async def discover_session_provider_commands(
         return provider_command_snapshot(inventory, provider_command_support(True, "native_activation_request")), inventory
     if backend == BACKEND_OPENCODE:
         try:
-            env = runner_env()
+            env = other_account_env(session, runner_env()) if session.get("provider_account_id") else runner_env()
             home = str(env.get("HOME") or Path.home())
             inventory = await asyncio.to_thread(
                 opencode_provider_skill_inventory,
@@ -63976,8 +64277,8 @@ async def fork_codex_thread(
     *,
     last_turn_id: str | None = None,
 ) -> str:
-    selected_provider = CODEX_PROVIDER_STORE.for_session(sess)
-    CODEX_PROVIDER_STORE.require_thread(source_thread_id, selected_provider)
+    selected_provider = CODEX_PROVIDER_STORE.scoped(sess).for_session(sess)
+    CODEX_PROVIDER_STORE.scoped(sess).require_thread(source_thread_id, selected_provider)
     cwd = existing_cwd(str(sess.get("cwd") or DEFAULT_CWD))
     manager = await codex_app_server_manager(sess)
     bound_fork_ids: set[str] = set()
@@ -63985,7 +64286,7 @@ async def fork_codex_thread(
     async def journal_created_fork(thread_id: str) -> bool:
         # Persist the provider generation before publishing orphan recovery.
         # Joining this task on cancellation preserves both pieces together.
-        await asyncio.to_thread(CODEX_PROVIDER_STORE.record_thread, thread_id, selected_provider)
+        await asyncio.to_thread(CODEX_PROVIDER_STORE.scoped(sess).record_thread, thread_id, selected_provider)
         bound_fork_ids.add(thread_id)
         return await persist_abandoned_fork_provider_thread(thread_id)
 
@@ -65589,7 +65890,8 @@ async def run_claude_print(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
-            env={**agent_runner_env(session_id, runtime_env), **PROVIDER_CONNECTION_STORE.claude_overrides(sess)[0]} if sess.get("provider_connection") == "custom" else agent_runner_env(session_id, runtime_env),
+            env={**native_account_env(sess, agent_runner_env(session_id, runtime_env)),
+                 **(PROVIDER_CONNECTION_STORE.claude_overrides(sess)[0] if sess.get("provider_connection") == "custom" else {})},
             limit=PROCESS_STREAM_LIMIT,
             start_new_session=True,
         )
@@ -65600,7 +65902,8 @@ async def run_claude_print(
         )
         try:
             if released:
-                record_runtime_failure(BACKEND_CLAUDE, e, spawn_failure=True)
+                if not sess.get("provider_account_id"):
+                    record_runtime_failure(BACKEND_CLAUDE, e, spawn_failure=True)
                 await append_event(session_id, "error", {"run_id": run_id, "backend": BACKEND_CLAUDE, "message": f"failed to start Claude: {e}", **run_event_metadata(run_id)})
                 await append_turn_finished_event(session_id, {
                     "run_id": run_id,
@@ -65820,16 +66123,18 @@ async def run_claude_print(
         or proc.returncode not in (0, None)
         or empty_result_error
     ):
-        record_runtime_failure(
-            BACKEND_CLAUDE,
-            result_error
-            or stream_error
-            or stderr
-            or empty_result_error
-            or f"exit {proc.returncode}",
-        )
+        if not sess.get("provider_account_id"):
+            record_runtime_failure(
+                BACKEND_CLAUDE,
+                result_error
+                or stream_error
+                or stderr
+                or empty_result_error
+                or f"exit {proc.returncode}",
+            )
     elif not stopped:
-        record_runtime_success(BACKEND_CLAUDE)
+        if not sess.get("provider_account_id"):
+            record_runtime_success(BACKEND_CLAUDE)
     if provider_id and not result_error:
         await persist_run_provider_session(
             session_id,
@@ -66320,7 +66625,8 @@ async def finish_claude_sdk_start_failure(
             expected_run_id=run_id,
             ownership_token=ownership_token,
         )
-        record_runtime_failure(BACKEND_CLAUDE, message, spawn_failure=True)
+        if not (STORE.sessions.get(session_id) or {}).get("provider_account_id"):
+            record_runtime_failure(BACKEND_CLAUDE, message, spawn_failure=True)
         await append_event(session_id, "error", {
             "run_id": run_id,
             "backend": BACKEND_CLAUDE,
@@ -68417,10 +68723,11 @@ async def run_claude_sdk(
                         **previous_metadata,
                     })
                 if previous_empty_error or previous_projection_error:
-                    record_runtime_failure(
-                        BACKEND_CLAUDE,
-                        previous_empty_error or "Claude assistant error",
-                    )
+                    if not sess.get("provider_account_id"):
+                        record_runtime_failure(
+                            BACKEND_CLAUDE,
+                            previous_empty_error or "Claude assistant error",
+                        )
                 await append_turn_finished_event(session_id, {
                     "run_id": previous_run_id,
                     "backend": BACKEND_CLAUDE,
@@ -68775,15 +69082,17 @@ async def run_claude_sdk(
             or empty_result_error
         ):
             if not stopped:
-                record_runtime_failure(
-                    BACKEND_CLAUDE,
-                    stream_error
-                    or result_error
-                    or empty_result_error
-                    or "Claude assistant error",
-                )
+                if not sess.get("provider_account_id"):
+                    record_runtime_failure(
+                        BACKEND_CLAUDE,
+                        stream_error
+                        or result_error
+                        or empty_result_error
+                        or "Claude assistant error",
+                    )
         elif not stopped:
-            record_runtime_success(BACKEND_CLAUDE)
+            if not sess.get("provider_account_id"):
+                record_runtime_success(BACKEND_CLAUDE)
         with suppress(Exception):
             await finish_outputs(
                 current_run_id,
@@ -69113,7 +69422,7 @@ async def run_codex_exec(
         await append_event(session_id, "cwd_fallback", {"run_id": run_id, "requested_cwd": requested_cwd, "cwd": cwd})
     public_cmd = redacted_provider_argv(cmd, BACKEND_CODEX)
     await append_event(session_id, "process_started", {"run_id": run_id, "backend": BACKEND_CODEX, "argv": public_cmd, "cwd": cwd})
-    env = agent_runner_env(session_id, runtime_env)
+    env = native_account_env(sess, agent_runner_env(session_id, runtime_env))
     codex_dir = os.path.dirname(os.path.abspath(CODEX_BIN))
     if codex_dir and codex_dir not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = codex_dir + os.pathsep + env.get("PATH", "")
@@ -69134,7 +69443,8 @@ async def run_codex_exec(
         )
         try:
             if released:
-                record_runtime_failure(BACKEND_CODEX, e, spawn_failure=True)
+                if not sess.get("provider_account_id"):
+                    record_runtime_failure(BACKEND_CODEX, e, spawn_failure=True)
                 await append_event(session_id, "error", {"run_id": run_id, "backend": BACKEND_CODEX, "message": f"failed to start Codex: {e}", **run_event_metadata(run_id)})
                 await append_turn_finished_event(session_id, {
                     "run_id": run_id,
@@ -69195,7 +69505,7 @@ async def run_codex_exec(
     started_tool_ids: set[str] = set()
     finished_tool_ids: set[str] = set()
     changed_paths: set[str] = set()
-    codex_history_path = find_codex_history(provider_id) if provider_id else None
+    codex_history_path = find_codex_history(provider_id, native_history_root(sess, "codex")) if provider_id else None
     codex_history_pos = codex_history_path.stat().st_size if codex_history_path and codex_history_path.exists() else 0
     manifest_watch_task = asyncio.create_task(watch_manifest_artifacts(session_id, run_id, manifest_path, seen_artifacts))
 
@@ -69212,7 +69522,7 @@ async def run_codex_exec(
             standalone_provider_context=standalone_provider_context,
         )
         if not codex_history_path:
-            codex_history_path = find_codex_history(provider_id)
+            codex_history_path = find_codex_history(provider_id, native_history_root(sess, "codex"))
             codex_history_pos = codex_history_path.stat().st_size if codex_history_path and codex_history_path.exists() else 0
 
     async def emit_assistant_text(text: str) -> None:
@@ -69367,7 +69677,7 @@ async def run_codex_exec(
     async def drain_codex_history() -> bool:
         nonlocal codex_history_path, codex_history_pos
         if not codex_history_path and provider_id:
-            codex_history_path = find_codex_history(provider_id)
+            codex_history_path = find_codex_history(provider_id, native_history_root(sess, "codex"))
             codex_history_pos = codex_history_path.stat().st_size if codex_history_path and codex_history_path.exists() else 0
         if not codex_history_path or not codex_history_path.exists():
             return False
@@ -69572,9 +69882,11 @@ async def run_codex_exec(
             **run_event_metadata(run_id),
         })
     if not stopped and (stream_error or idle_killed or resume_stalled or proc.returncode not in (0, None) or silent_completion):
-        record_runtime_failure(BACKEND_CODEX, terminal_error or stream_error or f"exit {proc.returncode}")
+        if not sess.get("provider_account_id"):
+            record_runtime_failure(BACKEND_CODEX, terminal_error or stream_error or f"exit {proc.returncode}")
     elif not stopped:
-        record_runtime_success(BACKEND_CODEX)
+        if not sess.get("provider_account_id"):
+            record_runtime_success(BACKEND_CODEX)
     if provider_id and not standalone_provider_context:
         await persist_run_provider_session(
             session_id,
@@ -69816,7 +70128,7 @@ async def run_cursor(
             return str(exc), True
 
     broker = CursorToolBroker(codex_provider_mcp_tool_definition(), execute)
-    profile = CursorRuntimeProfile(agent_runner_env(session_id), existing_cwd(str(sess.get("cwd") or DEFAULT_CWD)))
+    profile = CursorRuntimeProfile(other_account_env(sess, agent_runner_env(session_id)), existing_cwd(str(sess.get("cwd") or DEFAULT_CWD)))
     try:
         tool_env = await broker.start()
         profile.env.update(tool_env)
@@ -69873,7 +70185,8 @@ async def run_cursor_process(
         )
         try:
             if released:
-                record_runtime_failure(BACKEND_CURSOR, error, spawn_failure=True)
+                if not sess.get("provider_account_id"):
+                    record_runtime_failure(BACKEND_CURSOR, error, spawn_failure=True)
                 await append_event(session_id, "error", {
                     "run_id": run_id,
                     "backend": BACKEND_CURSOR,
@@ -69914,7 +70227,7 @@ async def run_cursor_process(
     cmd.extend(sess.get("_cursor_tool_flags") or [])
     public_cmd = redacted_provider_argv(cmd, BACKEND_CURSOR)
     await append_event(session_id, "process_started", {"run_id": run_id, "backend": BACKEND_CURSOR, "argv": public_cmd, "cwd": cwd})
-    env = agent_runner_env(session_id)
+    env = other_account_env(sess, agent_runner_env(session_id))
     env.update(sess.get("_cursor_tool_env") or {})
     # Last overlay: a saved key cannot inherit an auth-token override, write
     # the shared CLI credential store, or be redirected by project direnv.
@@ -69948,7 +70261,8 @@ async def run_cursor_process(
         )
         try:
             if released:
-                record_runtime_failure(BACKEND_CURSOR, e, spawn_failure=True)
+                if not sess.get("provider_account_id"):
+                    record_runtime_failure(BACKEND_CURSOR, e, spawn_failure=True)
                 await append_event(session_id, "error", {"run_id": run_id, "backend": BACKEND_CURSOR, "message": f"failed to start Cursor: {e}", **run_event_metadata(run_id)})
                 await append_turn_finished_event(session_id, {
                     "run_id": run_id,
@@ -70552,7 +70866,7 @@ async def run_cursor_process(
     )
     cursor_auth_state = (
         await asyncio.to_thread(cursor_auth_probe_state, cursor_bin)
-        if cursor_auth_signal and sess.get("provider_connection") != "custom"
+        if cursor_auth_signal and not sess.get("provider_account_id") and sess.get("provider_connection") != "custom"
         else None
     )
     cursor_auth_failed = cursor_auth_state == "unauthenticated"
@@ -70639,7 +70953,7 @@ async def run_cursor_process(
             else None
         )
     )
-    if not stopped and sess.get("provider_connection") != "custom" and (
+    if not stopped and not sess.get("provider_account_id") and sess.get("provider_connection") != "custom" and (
         timeout_error
         or stream_error
         or protocol_error
@@ -70657,7 +70971,7 @@ async def run_cursor_process(
             auth_failure=cursor_auth_failed,
             runtime_error=cursor_auth_validation_error,
         )
-    elif not stopped and sess.get("provider_connection") != "custom":
+    elif not stopped and not sess.get("provider_account_id") and sess.get("provider_connection") != "custom":
         record_runtime_success(BACKEND_CURSOR)
 
     successful_terminal = bool(
@@ -71306,9 +71620,8 @@ async def run_opencode_process(
         released = await release_turn_slot(session_id, expected_run_id=run_id)
         try:
             if released:
-                record_runtime_failure(
-                    BACKEND_OPENCODE, error, spawn_failure=True
-                )
+                if not sess.get("provider_account_id"):
+                    record_runtime_failure(BACKEND_OPENCODE, error, spawn_failure=True)
                 await append_event(session_id, "error", {
                     "run_id": run_id,
                     "backend": BACKEND_OPENCODE,
@@ -71438,7 +71751,7 @@ async def run_opencode_process(
             instruction_path = write_opencode_turn_instruction_file(
                 instruction_content
             )
-        env = agent_runner_env(session_id, runtime_env)
+        env = other_account_env(sess, agent_runner_env(session_id, runtime_env))
         env.update(PROVIDER_CONNECTION_STORE.opencode_overrides(sess, env))
         env.update(build_opencode_env_overrides(
             permission_mode,
@@ -71481,7 +71794,8 @@ async def run_opencode_process(
         try:
             if released:
                 safe_error = redact_helper_output(e)
-                record_runtime_failure(BACKEND_OPENCODE, safe_error, spawn_failure=True)
+                if not sess.get("provider_account_id"):
+                    record_runtime_failure(BACKEND_OPENCODE, safe_error, spawn_failure=True)
                 await append_event(session_id, "error", {
                     "run_id": run_id,
                     "backend": BACKEND_OPENCODE,
@@ -72433,7 +72747,7 @@ async def run_opencode_process(
             else None
         )
     )
-    if not stopped and (
+    if not stopped and not sess.get("provider_account_id") and (
         timeout_error
         or stream_error
         or protocol_error
@@ -72451,7 +72765,7 @@ async def run_opencode_process(
                 runtime_failure_reason or "The latest OpenCode run failed.",
                 executable=opencode_bin,
             )
-    elif not stopped:
+    elif not stopped and not sess.get("provider_account_id"):
         record_runtime_success(BACKEND_OPENCODE)
 
     successful_terminal = bool(
@@ -72689,7 +73003,7 @@ async def run_codex_app_server(
     provider_command: ProviderCommandRecord | None = None,
     provider_runtime_env: dict[str, str] | None = None,
 ) -> None:
-    selected_provider = CODEX_PROVIDER_STORE.for_session(sess)
+    selected_provider = CODEX_PROVIDER_STORE.scoped(sess).for_session(sess)
     if selected_provider:
         # Freeze before the first await; Save may replace the current pointer
         # while this turn is preparing its workspace or starting its client.
@@ -74663,7 +74977,7 @@ async def run_codex_app_server(
                 if selected_provider:
                     overrides.update(codex_provider.turn_overrides(model, effort,
                         summary=codex_provider.runtime_summary(selected_provider,
-                            CODEX_PROVIDER_STORE.cached_catalog(selected_provider))))
+                            CODEX_PROVIDER_STORE.scoped(sess).cached_catalog(selected_provider))))
                 if service_tier:
                     overrides["serviceTier"] = codex_app_server_service_tier(service_tier)
 
@@ -75476,6 +75790,7 @@ async def run_codex_app_server(
                 if failure_kind != "failed":
                     terminal_error = codex_provider.test_result(failure_kind)["message"]
             if (codex_provider.session_choice(sess.get("codex_provider")) == "default"
+                    and not sess.get("provider_account_id")
                     and getattr(manager, "_agentsdock_login_superseded", False) is not True):
                 record_runtime_failure(BACKEND_CODEX, terminal_error)
             if not error_emitted:
@@ -75487,6 +75802,7 @@ async def run_codex_app_server(
                     **current_metadata(),
                 })
         elif (not stopped and codex_provider.session_choice(sess.get("codex_provider")) == "default"
+                and not sess.get("provider_account_id")
                 and getattr(manager, "_agentsdock_login_superseded", False) is not True):
             record_runtime_success(BACKEND_CODEX)
 
@@ -76103,7 +76419,7 @@ async def _start_turn_admission_locked(
     if str(runtime_preview_session.get("backend") or DEFAULT_BACKEND).strip().lower() == BACKEND_CODEX:
         await prepare_codex_login_turn(runtime_preview_session)
     opencode_cwd: str | None = None
-    opencode_execution_key: tuple[str] | None = None
+    opencode_execution_key: tuple[str, ...] | None = None
     if str(
         runtime_preview_session.get("backend") or DEFAULT_BACKEND
     ).strip().lower() == BACKEND_OPENCODE:
@@ -84955,6 +85271,7 @@ async def health() -> dict[str, Any]:
             "provider_usage": {"available": bool(AGENT_TOKEN), "version": 1, "backends": ["codex", "claude"]},
             "side_questions": side_questions.capability(),
             "provider_history_delete": {"backends": provider_history_delete_backends()},
+            "provider_accounts_v1": {"version": 1, "available": bool(AGENT_TOKEN), "modes": provider_accounts.MODES},
             "codex_auth_v1": codex_auth.capability(available=bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC),
             "codex_provider_v1": {"available": bool(AGENT_TOKEN) and CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC, "wire_api": "responses", "per_chat": True, "per_chat_models": True, "model_discovery": True, "model_compatibility": True},
             "provider_connections_v1": {"available": bool(AGENT_TOKEN), "per_chat": True, "backends": [BACKEND_CLAUDE, BACKEND_OPENCODE, BACKEND_CURSOR, BACKEND_GEMINI]},
@@ -86385,6 +86702,68 @@ async def reload_codex_login() -> bool:
                for manager in codex_app_server_managers())
 
 
+def provider_login_executable(backend: str) -> str | None:
+    if backend == BACKEND_CURSOR:
+        return resolve_cursor_executable()
+    if backend == BACKEND_OPENCODE:
+        return resolve_opencode_executable()
+    binary = {BACKEND_CODEX: CODEX_BIN, BACKEND_CLAUDE: CLAUDE_BIN}.get(backend)
+    return shutil.which(binary, path=runner_env().get("PATH")) if binary else None
+
+
+async def remove_provider_account(account_id: str) -> None:
+    async with STORE._lock:
+        account = PROVIDER_ACCOUNTS.record(account_id)
+        PROVIDER_ACCOUNTS.remove_unused(account_id, STORE.sessions.values())
+    if account["backend"] == "codex":
+        # A usage read can own a process before the first chat is created.
+        # Once the record is gone, no caller can resolve or restart its home.
+        cleanup = asyncio.create_task(retire_removed_codex_account(account_id))
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await join_task_despite_caller_cancellation(cleanup)
+            raise
+
+
+async def retire_removed_codex_account(account_id: str):
+    async with CODEX_GOALS_CONFIG_LOCK:
+        async with CODEX_APP_SERVER_MANAGER_LOCK:
+            managers = [m for m in codex_app_server_managers() if getattr(m, "_agentsdock_account_id", None) == account_id]
+            for table in (CODEX_CUSTOM_APP_SERVER_MANAGERS, CODEX_SESSION_APP_SERVER_MANAGERS):
+                for key, owner in tuple(table.items()):
+                    if owner in managers:
+                        del table[key]
+            for manager in managers:
+                if manager in CODEX_RETIRED_APP_SERVER_MANAGERS:
+                    CODEX_RETIRED_APP_SERVER_MANAGERS.remove(manager)
+            CODEX_ACCOUNT_LOGIN_REVISIONS.pop(account_id, None)
+            CODEX_PROVIDER_STORE.forget_account(account_id)
+    await asyncio.gather(*(manager.close() for manager in managers))
+
+
+async def provider_account_catalog(account: dict, *, refresh: bool = False) -> dict:
+    backend, account_id = account["backend"], account["id"]
+    if account["mode"] == "native":
+        if backend in (BACKEND_CODEX, BACKEND_CLAUDE):
+            return await named_native_catalog(backend, account_id, refresh=refresh)
+        return await named_other_catalog(backend, account_id, refresh=refresh)
+    session = {"backend": backend, "provider_account_id": account_id,
+               "codex_provider": "custom" if backend == BACKEND_CODEX else "default",
+               "provider_connection": "default" if backend == BACKEND_CODEX else "custom"}
+    if backend == BACKEND_CODEX:
+        custom = await asyncio.to_thread(CODEX_PROVIDER_STORE.scoped(session).catalog,
+                                         available=CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC)
+    else:
+        custom = await asyncio.to_thread(PROVIDER_CONNECTION_STORE.scoped(session).catalog, backend)
+    return {"custom_provider": custom, "native_credentials_present": False, "available": False, "models": [], "efforts": []}
+
+
+app.include_router(provider_accounts.create_router(store=lambda: PROVIDER_ACCOUNTS, authorize=require_native_admin_control,
+    executable=provider_login_executable, remove=remove_provider_account, catalog=provider_account_catalog,
+    modes=lambda: provider_accounts.MODES))
+
+
 app.include_router(codex_auth.create_router(
     authorize=require_native_admin_control,
     operation=codex_auth_operation,
@@ -86396,14 +86775,14 @@ app.include_router(codex_auth.create_router(
 CODEX_PROVIDER_SETTINGS_LOCK = asyncio.Lock()
 
 
-async def probe_codex_provider(selected: dict):
-    return await codex_provider.test_connection(selected, executable=CODEX_BIN, environment=runner_env())
+async def probe_codex_provider(selected: dict, *, session=None):
+    return await codex_provider.test_connection(selected, executable=CODEX_BIN, environment=native_account_env(session, runner_env()))
 
 
-async def mutate_codex_provider(selected: dict | None):
+async def mutate_codex_provider(selected: dict | None, *, account_id=None):
     """Save the requested endpoint; live work keeps its owner until idle."""
     async with CODEX_PROVIDER_SETTINGS_LOCK:
-        task = asyncio.create_task(replace_codex_provider_settings(selected))
+        task = asyncio.create_task(replace_codex_provider_settings(selected, account_id=account_id))
         try:
             await asyncio.shield(task)
         except BaseException:
@@ -86462,7 +86841,7 @@ async def release_codex_provider_writers(
                 return (
                     path.is_absolute()
                     and "archived_sessions" not in path.parts
-                    and path.resolve().is_relative_to(CODEX_SESSIONS_ROOT.resolve())
+                    and path.resolve().is_relative_to(native_history_root(session, "codex").resolve())
                     and path.is_file()
                 )
             if (child.get("id") != thread_id
@@ -86533,7 +86912,7 @@ async def settle_codex_provider_context(
         # Verify the actual native checkpoint instead of inferring portability
         # from provider labels: remote compaction can retain encrypted content.
         completed = await asyncio.to_thread(lambda: codex_provider.context_has_encrypted_items(
-            codex_rollout_path(str(context.get("thread_id") or "")))) is False
+            codex_rollout_path(str(context.get("thread_id") or ""), native_history_root(STORE.sessions.get(session_id), "codex")))) is False
     async with STORE._lock:
         session = STORE.sessions.get(session_id)
         if not session or session.get("_codex_provider_context") != context:
@@ -86582,7 +86961,7 @@ async def prepare_codex_provider_context(session_id: str) -> bool:
             return False
     # Plaintext threads need no extra model request. Only native rollout
     # metadata/context is inspected; no transcript is reconstructed or edited.
-    encrypted = await asyncio.to_thread(lambda: codex_provider.context_has_encrypted_items(codex_rollout_path(thread_id)))
+    encrypted = await asyncio.to_thread(lambda: codex_provider.context_has_encrypted_items(codex_rollout_path(thread_id, native_history_root(session, "codex"))))
     if encrypted is False:
         return True
     if isinstance(context, dict) and context.get("status") == "ready" and encrypted is None:
@@ -86644,7 +87023,7 @@ async def apply_codex_provider_when_idle(session_id: str, *, ignore_task=None) -
     if not isinstance(session.get("_codex_provider_pending"), dict):
         if session.get("codex_provider") != "custom":
             return reconciled
-        latest = CODEX_PROVIDER_STORE.registration()
+        latest = CODEX_PROVIDER_STORE.scoped(session).registration()
         if latest and latest.get("credential_id") == session.get("codex_provider_revision"):
             return reconciled
         if latest is None and session.get("_codex_provider_removed"):
@@ -86690,13 +87069,13 @@ async def apply_codex_provider_when_idle(session_id: str, *, ignore_task=None) -
         if not isinstance(pending, dict):
             return False
         desired = {**session, **pending}
-        selected = None if desired.get("_codex_provider_removed") else CODEX_PROVIDER_STORE.for_session(desired)
+        selected = None if desired.get("_codex_provider_removed") else CODEX_PROVIDER_STORE.scoped(session).for_session(desired)
         thread_id = session_codex_thread_id(session)
         previous = dict(session)
-        previous_binding = CODEX_PROVIDER_STORE.thread_binding(thread_id) if thread_id else None
+        previous_binding = CODEX_PROVIDER_STORE.scoped(session).thread_binding(thread_id) if thread_id else None
         try:
             if thread_id:
-                await asyncio.to_thread(CODEX_PROVIDER_STORE.record_thread, thread_id, selected)
+                await asyncio.to_thread(CODEX_PROVIDER_STORE.scoped(session).record_thread, thread_id, selected)
             codex_provider.apply_selection(session, desired)
             session["_codex_provider_switched"] = True
             session.pop("_codex_subagent_limit_applied", None)
@@ -86706,33 +87085,39 @@ async def apply_codex_provider_when_idle(session_id: str, *, ignore_task=None) -
             session.clear()
             session.update(previous)
             if thread_id:
-                await asyncio.to_thread(CODEX_PROVIDER_STORE.restore_thread_binding, thread_id, previous_binding)
+                await asyncio.to_thread(CODEX_PROVIDER_STORE.scoped(session).restore_thread_binding, thread_id, previous_binding)
             raise
     CODEX_GOAL_SYNC_GENERATIONS.pop(session_id, None)
     await broadcast_codex_provider_changed(session_id)
     return True
 
 
-async def replace_codex_provider_settings(selected: dict | None):
+async def replace_codex_provider_settings(selected: dict | None, *, account_id=None):
+    scope = {"backend": "codex", "provider_account_id": account_id, "codex_provider": "custom"}
+    store = codex_provider_store_for_session(scope) if account_id else CODEX_PROVIDER_STORE
     changed = []
     async with STORE._lock:
-        previous = CODEX_PROVIDER_STORE.registration()
+        previous = store.registration()
         if previous:
-            await asyncio.to_thread(CODEX_PROVIDER_STORE.retain_current)
+            await asyncio.to_thread(store.retain_current)
         # Pin legacy active owners before replacing the global pointer.
         for session in STORE.sessions.values():
+            if session.get("provider_account_id") != account_id:
+                continue
             if session.get("codex_provider") == "custom" and not session.get("codex_provider_revision") and previous:
                 session["codex_provider_revision"] = previous["credential_id"]
                 session["codex_provider_binding"] = codex_provider.binding(previous)
                 if session_codex_thread_id(session):
-                    await asyncio.to_thread(CODEX_PROVIDER_STORE.record_thread, session_codex_thread_id(session), previous)
+                    await asyncio.to_thread(store.record_thread, session_codex_thread_id(session), previous)
         if selected is None:
-            await asyncio.to_thread(CODEX_PROVIDER_STORE.reset)
+            await asyncio.to_thread(store.reset)
             current = None
         else:
-            await asyncio.to_thread(CODEX_PROVIDER_STORE.save, selected)
-            current = CODEX_PROVIDER_STORE.registration()
+            await asyncio.to_thread(store.save, selected)
+            current = store.registration()
         for session_id, session in STORE.sessions.items():
+            if session.get("provider_account_id") != account_id:
+                continue
             requested = codex_provider.requested_session(session)
             if requested.get("codex_provider") != "custom":
                 continue
@@ -86759,30 +87144,34 @@ async def custom_codex_discovery_native_models() -> dict:
     return await asyncio.to_thread(lambda: json.loads(Path(path).read_text(encoding="utf-8")))
 
 
-async def set_codex_default_model(model: str | None, expected_revision):
+async def set_codex_default_model(model: str | None, expected_revision, *, session=None):
+    store = codex_provider_store_for_session(session) if session else CODEX_PROVIDER_STORE
     async with CODEX_PROVIDER_SETTINGS_LOCK:
-        selected = await asyncio.to_thread(CODEX_PROVIDER_STORE.selection, include_key=True, include_revision=True)
+        selected = await asyncio.to_thread(store.selection, include_key=True, include_revision=True)
         if not selected or selected.get("credential_id") != expected_revision:
             raise HTTPException(409, "Endpoint settings changed. Refresh and try again.")
-        status = await asyncio.to_thread(CODEX_PROVIDER_STORE.status)
+        status = await asyncio.to_thread(store.status)
         if status.get("connection_verified") is not True:
             raise HTTPException(409, "Check this API connection first.")
         replacement = {"base_url": selected["base_url"], "api_key": selected["api_key"],
                        "model": model, "connection_verified": True}
-        task = asyncio.create_task(replace_codex_provider_settings(replacement))
+        task = asyncio.create_task(replace_codex_provider_settings(replacement, account_id=store.account_id))
         try:
             await asyncio.shield(task)
         except BaseException:
             with suppress(BaseException): await join_task_despite_caller_cancellation(task)
             raise
-        current = await asyncio.to_thread(CODEX_PROVIDER_STORE.status)
+        current = await asyncio.to_thread(store.status)
         return {"backend": "codex", "revision": current["credential_id"], "default_model": current["model"]}
 
 
 app.include_router(provider_connections.create_router(
     authorize=require_native_admin_control, store=PROVIDER_CONNECTION_STORE,
-    cursor_catalog=lambda selected: cursor_api_key.catalog(selected, executable=resolve_cursor_executable(), env=runner_env()),
+    cursor_catalog=lambda selected, session=None: cursor_api_key.catalog(selected, executable=resolve_cursor_executable(),
+        env=other_account_env(session, runner_env()) if session else runner_env()),
     codex_store=CODEX_PROVIDER_STORE, codex_set_model=set_codex_default_model,
+    codex_resolve_store=lambda session: codex_provider_store_for_session(session),
+    named_account=lambda backend, account_id: named_cli_account_metadata(backend, account_id),
     session_lookup=lambda session_id: STORE.sessions.get(session_id),
     account=lambda backend: provider_connections.native_account_metadata(
         backend, env=runner_env(),
@@ -86797,6 +87186,7 @@ app.include_router(gemini_router(sys.modules[__name__]))
 app.include_router(codex_provider.create_router(
     authorize=require_native_admin_control,
     store=CODEX_PROVIDER_STORE,
+    resolve_store=codex_provider_store_for_session,
     mutate=mutate_codex_provider,
     probe=probe_codex_provider,
     available=lambda: CODEX_TRANSPORT != CODEX_TRANSPORT_EXEC,
@@ -86852,9 +87242,12 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
     parent_id = provider_id(session)
     if not parent_id:
         raise side_questions.SideQuestionError(409, "The native conversation has not started yet")
+    store = CODEX_PROVIDER_STORE.scoped(session) if session.get("provider_account_id") and backend == BACKEND_CODEX else CODEX_PROVIDER_STORE
     custom_codex = backend == BACKEND_CODEX and codex_provider.session_choice(session.get("codex_provider")) == "custom"
-    provider_revision = CODEX_PROVIDER_STORE.for_session(session)["credential_id"] if custom_codex else None
+    provider_revision = store.for_session(session)["credential_id"] if custom_codex else None
     binding = {"backend": backend, "parent_id": parent_id, "provider_revision": provider_revision}
+    if session.get("provider_account_id"):
+        binding["provider_account_id"] = session["provider_account_id"]
     if persisted_state is not None and any(persisted_state.get(key) != value for key, value in binding.items()):
         raise side_questions.SideQuestionError(410, "The main provider conversation changed; clear Side chat")
     if durable and persist_state is not None and persisted_state is None:
@@ -86880,13 +87273,14 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
             if not public_chat_share_session_exists(session_id):
                 raise side_questions.SideQuestionError(404, "Chat not found")
             current = STORE.sessions[session_id]
-            if str(current.get("backend") or DEFAULT_BACKEND).lower() != backend or provider_id(current) != parent_id:
+            if (str(current.get("backend") or DEFAULT_BACKEND).lower() != backend or provider_id(current) != parent_id
+                    or current.get("provider_account_id") != session.get("provider_account_id")):
                 raise side_questions.SideQuestionError(410, "The main provider conversation changed; clear Side chat")
             if backend == BACKEND_CODEX:
-                selected = CODEX_PROVIDER_STORE.for_session(current)
+                selected = store.for_session(current)
                 if (selected or {}).get("credential_id") != provider_revision:
                     raise side_questions.SideQuestionError(410, "This chat's Codex endpoint changed; clear Side chat")
-                CODEX_PROVIDER_STORE.require_thread(parent_id, selected)
+                store.require_thread(parent_id, selected)
             return current
 
         async def ask(self, question, *, history, runtime_settings=None, on_progress=None):
@@ -86916,14 +87310,14 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
                 # explicit side choices change them; never update the parent.
                 side_session = {**current, **self.runtime_settings, **requested}
                 model, effort, service_tier = codex_runtime_settings(side_session)
-                provider_selection = CODEX_PROVIDER_STORE.for_session(side_session, include_key=True)
+                provider_selection = store.for_session(side_session, include_key=True)
                 summary = None
                 if provider_selection:
                     model = provider_selection["model"]
                     effort = codex_provider.runtime_effort(provider_selection,
-                        CODEX_PROVIDER_STORE.cached_catalog(provider_selection), side_session.get("effort"))
+                        store.cached_catalog(provider_selection), side_session.get("effort"))
                     summary = codex_provider.runtime_summary(provider_selection,
-                        CODEX_PROVIDER_STORE.cached_catalog(provider_selection))
+                        store.cached_catalog(provider_selection))
                     provider_selection["effort"] = effort
                     provider_selection["reasoning_summary"] = summary
                 self.runtime_settings = {"model": model, "effort": effort}
@@ -86983,7 +87377,7 @@ async def create_native_side_chat(session_id: str, *, persisted_state=None, pers
                         model=model if isinstance(model, str) and model.strip() else None,
                         cwd=cwd, fork_overrides=fork_overrides, turn_overrides=turn_overrides,
                         server_request_handler=side_server_request,
-                        env=side_questions.isolated_environment(runner_env()),
+                        env=side_questions.isolated_environment(native_account_env(current, runner_env()) if current.get("provider_account_id") else runner_env()),
                         provider_selection=provider_selection, durable=durable,
                         resume_state=self.codex_state, persist_state=save_codex_state)
                 result = {**self.runtime_settings, "answer": await self.codex.ask(question, on_progress=on_progress,
@@ -87033,7 +87427,8 @@ async def delete_side_chat_native_forks(session_id: str, forks):
     with local_history_import_guard():
         owners = await protected_provider_history(deleting_forks=forks)
         protected = {tid for provider, tid in owners if provider == BACKEND_CODEX}
-        await delete_saved_codex_side_forks(forks, executable=CODEX_BIN, env=runner_env(), protected=protected)
+        await delete_saved_codex_side_forks(forks, executable=CODEX_BIN,
+            env=native_account_env(STORE.sessions.get(session_id), runner_env()), protected=protected)
 
 
 SIDE_QUESTIONS = side_questions.SideQuestions(native_factory=create_native_side_chat, delete_native_forks=delete_side_chat_native_forks,
@@ -90206,18 +90601,28 @@ async def runtime_catalog(refresh: bool = False) -> dict[str, Any]:
         # A disconnected client must neither cancel shared work nor leave an
         # unobserved failure when all its waiters have gone away.
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-    return copy.deepcopy(await asyncio.shield(task))
+    catalog = copy.deepcopy(await asyncio.shield(task))
+    catalog["provider_accounts"] = await asyncio.to_thread(PROVIDER_ACCOUNTS.accounts)
+    return catalog
 
 
 @app.get("/api/runtime/usage")
 async def runtime_provider_usage(
     request: Request, backend: str, session_id: str | None = None,
-    codex_provider: str | None = None, refresh: bool = False,
+    codex_provider: str | None = None, refresh: bool = False, provider_account_id: str | None = None,
 ) -> JSONResponse:
     require_native_admin_control(request)
     session = STORE.sessions.get(session_id) if session_id else None
     if session_id and session is None:
         raise HTTPException(404, "session not found")
+    if provider_account_id is not None:
+        account = PROVIDER_ACCOUNTS.get(backend, provider_account_id)
+        if session is not None and session.get("provider_account_id") != provider_account_id:
+            raise HTTPException(409, "This chat belongs to another provider account.")
+        if session is None:
+            mode = "custom" if account["mode"] == "custom" else "default"
+            session = {"backend": backend, "provider_account_id": provider_account_id,
+                       "codex_provider": mode, "provider_connection": mode}
     if backend not in {BACKEND_CODEX, BACKEND_CLAUDE}:
         result = provider_usage.unavailable(backend, "unsupported_provider")
     elif session is not None and str(session.get("backend") or DEFAULT_BACKEND).lower() != backend:
@@ -90234,6 +90639,8 @@ async def runtime_provider_usage(
                 result = await PROVIDER_USAGE.read_codex(manager, refresh=refresh)
             except Exception:
                 result = provider_usage.unavailable(backend, "temporarily_unavailable")
+    elif (session or {}).get("provider_connection") == "custom":
+        result = provider_usage.unavailable(backend, "custom_endpoint", account_kind="custom")
     else:
         generation = (CLAUDE_SDK_MANAGER.usage_generation(session_id)
                       if session_id and CLAUDE_SDK_MANAGER is not None else None)
@@ -91209,6 +91616,10 @@ async def ensure_backend_update_allowed(
     yet, while still allowing idempotent saves from older clients.
     """
 
+    if "provider_account_id" in patch and patch["provider_account_id"] != current.get("provider_account_id"):
+        if (session_backend_locked(current) or session_id in ACTIVE or session_id in BUSY_SESSIONS
+                or QUEUED_TURNS.get(session_id) or any(not task.done() for task in SESSION_TURN_TASKS.get(session_id, ()))):
+            raise HTTPException(409, "This chat already owns provider work. Choose the other account in a new chat.")
     if ("backend" not in patch or patch.get("backend") is None) and "codex_provider" not in patch:
         return
     current_backend = str(
@@ -91915,7 +92326,7 @@ async def reload_session_provider(session_id: str) -> dict[str, Any]:
                         raise HTTPException(409, "Wait for active Codex work to finish before restoring archived threads.")
                     await release_codex_provider_writers(recovery_manager, session_id, [])
                 if codex_provider.session_choice(session.get("codex_provider")) != "custom":
-                    await refresh_codex_app_server_login(request_handoff=True)
+                    await refresh_codex_app_server_login(request_handoff=True, **({"session": session} if session.get("provider_account_id") else {}))
                 runtime = await codex_runtime_snapshot(session_id)
 
             latest_session = STORE.sessions.get(session_id) or session
@@ -92756,7 +93167,10 @@ async def refresh_claude_goal(
             CLAUDE_GOAL_PATHS.pop(session_id, None)
             path = None
         if path is None:
-            path = await asyncio.to_thread(find_claude_history, provider_id)
+            if session.get("provider_account_id"):
+                path = await asyncio.to_thread(find_claude_history, provider_id, native_history_root(session, "claude"))
+            else:
+                path = await asyncio.to_thread(find_claude_history, provider_id)
             if path is not None:
                 CLAUDE_GOAL_PATHS[session_id] = path
         if path is None:
@@ -94427,10 +94841,10 @@ async def remove_owned_provider_history(session_id: str, owned: set[tuple[str, s
         claude_ids = {provider_id for backend, provider_id in owned if backend == BACKEND_CLAUDE}
         codex_ids = {provider_id for backend, provider_id in owned if backend == BACKEND_CODEX}
         try:
-            claude_targets = await asyncio.to_thread(claude_history_deletion_targets, CLAUDE_PROJECTS_ROOT, claude_ids) if claude_ids else []
+            claude_targets = await asyncio.to_thread(claude_history_deletion_targets, native_history_root(STORE.sessions.get(session_id), "claude"), claude_ids) if claude_ids else []
             if codex_ids or forks:
                 try:
-                    env = runner_env()
+                    env = native_account_env(STORE.sessions.get(session_id), runner_env())
                     if await asyncio.to_thread(codex_import_has_separate_history, codex_ids | set(forks), env):
                         raise side_questions.SideQuestionError(409, "This history is in a separate Codex import directory. Delete it from its original Codex installation, or remove the AgentsDock chat only.")
                     await delete_saved_codex_threads(sorted(codex_ids), forks, executable=CODEX_BIN, env=env,
@@ -94998,7 +95412,7 @@ def claude_imported_fork_boundary(
     cursor = normalized_history_sync_cursor({**parent, "_history_sync_cursor": checkpoint.get("cursor")})
     if cursor is None or cursor["backend"] != BACKEND_CLAUDE or cursor["provider_session_id"] != provider_id:
         raise ValueError("imported history checkpoint belongs to a different provider")
-    path = contained_jsonl_path(Path(cursor["source_path"]), CLAUDE_PROJECTS_ROOT)
+    path = contained_jsonl_path(Path(cursor["source_path"]), native_history_root(parent, "claude"))
     if path is None:
         raise ValueError("imported history checkpoint transcript is unavailable")
     remaining = int(cursor["source_offset"])
@@ -95088,9 +95502,10 @@ def claude_completed_fork_boundary(
     ), {})
     start_time = parse_job_timestamp(str(started.get("ts") or ""))
     cwd = str(parent.get("cwd") or "")
-    expected_path = claude_resume_file_for_cwd(provider_id, cwd)
+    root = native_history_root(parent, "claude")
+    expected_path = claude_resume_file_for_cwd(provider_id, cwd, root)
     paths = [expected_path] if expected_path.is_file() else [
-        path for path in claude_history_candidates(provider_id)
+        path for path in claude_history_candidates(provider_id, root)
         if claude_transcript_matches_cwd(path, cwd)
     ]
     matches: set[str] = set()
@@ -95197,11 +95612,11 @@ async def _fork_session_locked(
     if parent_backend == BACKEND_CODEX:
         # Endpoint rejection must not become a memory fork that sends the
         # original conversation to a different host after settings change.
-        selected_provider = CODEX_PROVIDER_STORE.for_session(parent)
+        selected_provider = CODEX_PROVIDER_STORE.scoped(parent).for_session(parent)
         if selected_provider:
             parent["codex_provider_revision"] = selected_provider["credential_id"]
             parent["codex_provider_binding"] = codex_provider.binding(selected_provider)
-        CODEX_PROVIDER_STORE.require_thread(
+        CODEX_PROVIDER_STORE.scoped(parent).require_thread(
             parent_codex_thread_id, selected_provider,
         )
     parent_claude_session_id = (

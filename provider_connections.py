@@ -71,12 +71,34 @@ def selection(backend: str, value: object) -> dict:
 
 class ConnectionStore:
     """Private, atomic, revision-fenced records; API responses never return keys."""
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, account_home=None, account_id=None):
         self.root = root
+        self.account_home = account_home
+        self.account_id = account_id
+        self.account_stores = {}
         self.lock = threading.RLock()
         self.catalog_cache = {}
         self.catalog_status = {}
         self.model_checks = {}
+
+    def scoped(self, session: dict):
+        """Resolve credentials and caches only within the selected custom profile."""
+        account_id = session.get("provider_account_id")
+        if account_id in (None, "default") and self.account_id is None:
+            return self
+        if self.account_id is not None and self.account_id == account_id:
+            return self
+        if not self.account_home or not isinstance(account_id, str):
+            raise HTTPException(409, "This API account is unavailable.")
+        backend = backend_name(session.get("backend"))
+        home = self.account_home(backend, account_id)
+        if not home:
+            raise HTTPException(409, "This API account is unavailable.")
+        key = (backend, account_id, home)
+        with self.lock:
+            if key not in self.account_stores:
+                self.account_stores[key] = ConnectionStore(home / ".agentsdock-connections", account_id=account_id)
+            return self.account_stores[key]
 
     def remember_catalog(self, backend: str, value: dict, result: dict) -> list[dict]:
         key = (backend, value["revision"])
@@ -109,7 +131,7 @@ class ConnectionStore:
         if self.root.is_symlink() or self.root.parent.is_symlink():
             raise ValueError("unsafe directory")
         if create:
-            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.root.mkdir(mode=0o700, parents=self.account_id is None, exist_ok=True)
         if self.root.exists():
             info = self.root.stat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -199,6 +221,9 @@ class ConnectionStore:
         """Pin once; replacement preserves identity, Forget revokes it."""
         if session.get("provider_connection") != "custom":
             return {}
+        selected = self.scoped(session)
+        if selected is not self:
+            return selected.bind(session)
         backend = backend_name(session.get("backend"))
         with self.lock:
             credential_id = session.get("provider_connection_revision")
@@ -236,6 +261,10 @@ class ConnectionStore:
 
     def catalog(self, backend: str, *, installed: bool = True, session: dict | None = None, summary: bool = False) -> dict:
         try:
+            if session:
+                selected = self.scoped(session)
+                if selected is not self:
+                    return selected.catalog(backend, installed=installed, session=session, summary=summary)
             value = self.for_session(session) if session else self.read(backend)
             configured = value.get("configured") is True and value.get("last_result") == "verified"
             model = value.get("model")
@@ -277,6 +306,10 @@ class ConnectionStore:
             return {"configured": False, "available": False, "models": [], "efforts": [], "model": None, "base_url": None}
 
     def claude_overrides(self, session: dict, *, runtime_settings: dict | None = None) -> tuple[dict, str | None]:
+        if session.get("provider_connection") == "custom":
+            selected = self.scoped(session)
+            if selected is not self:
+                return selected.claude_overrides(session, runtime_settings=runtime_settings)
         value = self.for_session(session)
         if not value:
             return {}, None
@@ -340,7 +373,7 @@ class ConnectionStore:
             identifier = session.get("provider_connection_revision")
             if not identifier:
                 raise KeyError("missing binding")
-            key = self.read(backend_name(session.get("backend")), identifier)["api_key"]
+            key = self.scoped(session).read(backend_name(session.get("backend")), identifier)["api_key"]
         except (HTTPException, KeyError):
             return "Custom API output unavailable." if isinstance(value, str) else {"message": "Custom API output unavailable."}
         def clean(item):
@@ -573,9 +606,35 @@ def native_account_metadata(backend: str, *, env=None, cursor_executable=None, c
 
 
 def create_router(*, authorize, store: ConnectionStore, check=probe, account=native_account_metadata,
-                  codex_store=None, codex_set_model=None, session_lookup=None, cursor_catalog=None) -> APIRouter:
+                  codex_store=None, codex_set_model=None, session_lookup=None, cursor_catalog=None,
+                  codex_resolve_store=None, named_account=None) -> APIRouter:
     router = APIRouter()
-    locks = {name: asyncio.Lock() for name in PROTOCOLS}
+    default_store = store
+    default_codex_store = codex_store
+    locks = {}
+
+    def request_scope(backend, request, session_id=None):
+        session = session_lookup(session_id) if session_id and session_lookup else None
+        if session_id and (not session or session.get("backend") != backend):
+            raise HTTPException(404, "Chat not found.")
+        supplied_id = request.query_params.get("provider_account_id")
+        if session_id and supplied_id is not None and (session.get("provider_account_id") or "default") != supplied_id:
+            raise HTTPException(409, "The selected account does not own this chat.")
+        account_id = (session or {}).get("provider_account_id") if session_id else supplied_id
+        context = {"backend": backend, "provider_account_id": account_id,
+                   "provider_connection": "custom", "codex_provider": "custom"}
+        selected_store, selected_codex_store = default_store, default_codex_store
+        if account_id not in (None, "default"):
+            if backend == "codex":
+                if codex_resolve_store is None:
+                    raise HTTPException(409, "This Codex API account is unavailable.")
+                selected_codex_store = codex_resolve_store(context)
+            else:
+                selected_store = default_store.scoped(context)
+        return selected_store, selected_codex_store, session, context
+
+    def operation_lock(backend, account_id):
+        return locks.setdefault((backend, account_id or "default"), asyncio.Lock())
 
     async def body(request: Request) -> dict:
         if request.headers.get("content-type", "").split(";")[0] != "application/json":
@@ -602,12 +661,16 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
     def reply(value):
         return JSONResponse(value, headers={"Cache-Control": "no-store"})
 
-    async def model_selection(backend, session_id=None):
+    async def cursor_models(selected, context):
+        if cursor_catalog is None:
+            raise HTTPException(501, "Cursor API keys are unavailable.")
+        if context["provider_account_id"] not in (None, "default"):
+            return await cursor_catalog(selected, session=context)
+        return await cursor_catalog(selected)
+
+    async def model_selection(backend, store, codex_store, session=None):
         if backend not in {"codex", "claude", "opencode", "cursor", "gemini"}:
             raise HTTPException(400, "Unsupported custom endpoint.")
-        session = session_lookup(session_id) if session_id and session_lookup else None
-        if session_id and (not session or session.get("backend") != backend):
-            raise HTTPException(404, "Chat not found.")
         if backend == "codex":
             if codex_store is None: raise HTTPException(501, "Custom model settings are unavailable.")
             selected = await asyncio.to_thread(codex_store.for_session, session, include_key=True) if session else await asyncio.to_thread(codex_store.selection, include_key=True, include_revision=True)
@@ -620,10 +683,10 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
     @router.get("/api/admin/provider-models/{backend}")
     async def models(backend: str, request: Request, session_id: str | None = None):
         authorize(request)
-        selected = await model_selection(backend, session_id)
+        store, codex_store, session, context = request_scope(backend, request, session_id)
+        selected = await model_selection(backend, store, codex_store, session)
         if backend == "cursor":
-            if cursor_catalog is None: raise HTTPException(501, "Cursor API keys are unavailable.")
-            result = await cursor_catalog(selected)
+            result = await cursor_models(selected, context)
         elif backend == "gemini":
             from gemini_api import catalog, model_options
             result = await asyncio.to_thread(catalog, selected)
@@ -633,7 +696,7 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
         # Fence a settings read that raced replacement/forget. Session bindings
         # deliberately remain usable independently of the current settings.
         if not session_id:
-            current = await model_selection(backend)
+            current = await model_selection(backend, store, codex_store)
             if (current.get("credential_id"), current.get("revision")) != (selected.get("credential_id"), selected.get("revision")):
                 raise HTTPException(409, "Endpoint settings changed. Refresh and try again.")
         if backend == "codex":
@@ -652,6 +715,7 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
     @router.post("/api/admin/provider-models/{backend}/check")
     async def check_model(backend: str, request: Request):
         authorize(request)
+        store, codex_store, _, context = request_scope(backend, request)
         if backend not in {"claude", "opencode", "gemini"}:
             raise HTTPException(400, "Use this provider's native model check.")
         payload = await body(request)
@@ -660,18 +724,18 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
         model = validate_model(payload["model"])
         if not model or model == "auto":
             raise HTTPException(400, "Choose an explicit model for this check.")
-        selected = await model_selection(backend)
+        selected = await model_selection(backend, store, codex_store)
         if selected["revision"] != revision(payload["expected_revision"]):
             raise HTTPException(409, "Endpoint settings changed. Refresh and try again.")
-        if locks[backend].locked():
+        if operation_lock(backend, context["provider_account_id"]).locked():
             raise HTTPException(409, "An endpoint operation is already in progress.")
-        async with locks[backend]:
-            if (await model_selection(backend))["revision"] != selected["revision"]:
+        async with operation_lock(backend, context["provider_account_id"]):
+            if (await model_selection(backend, store, codex_store))["revision"] != selected["revision"]:
                 raise HTTPException(409, "Endpoint settings changed. Refresh and try again.")
             # Explicit, single-shot text request. Never changes saved model,
             # login readiness, credentials or a chat; no project/tool access.
             result = await check({**selected, "model": model})
-            current = await model_selection(backend)
+            current = await model_selection(backend, store, codex_store)
             if current["revision"] != selected["revision"]:
                 raise HTTPException(409, "Endpoint settings changed. Refresh and try again.")
             with store.lock:
@@ -684,14 +748,17 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
     @router.put("/api/admin/provider-models/{backend}")
     async def default_model(backend: str, request: Request):
         authorize(request)
+        store, codex_store, _, context = request_scope(backend, request)
         payload = await body(request)
         if set(payload) != {"model", "expected_revision"}: raise HTTPException(400, "Provide model and saved revision only.")
         model = validate_model(payload["model"]) if payload["model"] is not None else None
-        selected = await model_selection(backend)
+        selected = await model_selection(backend, store, codex_store)
         if backend == "codex":
             if not codex_set_model: raise HTTPException(501, "Custom model settings are unavailable.")
+            if context["provider_account_id"] not in (None, "default"):
+                return reply(await codex_set_model(model, payload["expected_revision"], session=context))
             return reply(await codex_set_model(model, payload["expected_revision"]))
-        async with locks[backend]:
+        async with operation_lock(backend, context["provider_account_id"]):
             # No new credential check: only the default changes, and the previous
             # check time/result must remain honest. Existing snapshots are untouched.
             def save_model():
@@ -729,12 +796,18 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
         authorize(request)
         if backend not in {"claude", "cursor", "opencode"}:
             raise HTTPException(400, "Unsupported CLI account.")
+        account_id = request.query_params.get("provider_account_id")
+        if account_id not in (None, "default"):
+            if named_account is None:
+                raise HTTPException(409, "This CLI account is unavailable.")
+            return reply(await named_account(backend, account_id))
         return reply(await asyncio.to_thread(account, backend))
 
     @router.get("/api/admin/provider-connections/{backend}")
     async def status(backend: str, request: Request):
         authorize(request)
         backend_name(backend)
+        store, _, _, _ = request_scope(backend, request)
         return reply(await asyncio.to_thread(store.public, backend))
 
     @router.put("/api/admin/provider-connections/{backend}")
@@ -743,11 +816,12 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
     async def change(backend: str, request: Request):
         authorize(request)
         backend_name(backend)
+        store, _, _, context = request_scope(backend, request)
         payload = await body(request)
         expected = revision(payload.get("expected_revision"))
-        if locks[backend].locked():
+        if operation_lock(backend, context["provider_account_id"]).locked():
             raise HTTPException(409, "An endpoint operation is already in progress.")
-        async with locks[backend]:
+        async with operation_lock(backend, context["provider_account_id"]):
             current = await asyncio.to_thread(store.read, backend)
             if current["revision"] != expected:
                 raise HTTPException(409, "Endpoint settings changed. Refresh and try again.")
@@ -762,8 +836,7 @@ def create_router(*, authorize, store: ConnectionStore, check=probe, account=nat
                 raise HTTPException(409, "Save an endpoint before checking it.")
             try:
                 if backend == "cursor":
-                    if cursor_catalog is None: raise HTTPException(501, "Cursor API keys are unavailable.")
-                    discovered = await cursor_catalog(selected)
+                    discovered = await cursor_models(selected, context)
                     result = "cli_update_required" if discovered.get("cli_update_required") else "verified" if discovered["discovery_status"] == "ready" and discovered["models"] else "connection_failed"
                 else:
                     result = await check(selected)
